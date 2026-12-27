@@ -1,0 +1,26 @@
+name: Close External Pull Requests
+
+on:
+  pull_request_target:
+    types: [opened, reopened]
+
+permissions:
+  pull-requests: write
+
+jobs:
+  close:
+    if: >-
+      github.repository == 'sidelit-dev/sidelit' &&
+      github.event.pull_request.head.repo.full_name != github.repository &&
+      github.event.pull_request.author_association != 'OWNER' &&
+      github.event.pull_request.author_association != 'MEMBER' &&
+      github.event.pull_request.author_association != 'COLLABORATOR'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Comment and close external pull request
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          gh pr close "$PR_NUMBER" --repo "$REPO" --comment "Thank you for your interest in \`sidelit\`! This project is open source (MIT) for everyone to use, audit, and fork, but we keep the zero-dependency codebase author-maintained and do not accept external pull requests. If you found a bug or have design feedback, please open an Issue or Discussion instead (or use Private Vulnerability Reporting for security issues)."

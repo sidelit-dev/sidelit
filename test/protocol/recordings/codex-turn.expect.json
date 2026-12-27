@@ -1,0 +1,9 @@
+[
+  "ready",
+  "delivered",
+  "text I’ll read the second line of `note.txt`.",
+  "tool exec-<uuid-4> started",
+  "tool exec-<uuid-4> completed",
+  "text 8fa6cb13036ade61",
+  "end done"
+]
