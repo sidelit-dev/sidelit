@@ -49,6 +49,17 @@ preferences. State what you ran, what you only read and what remains untested.
 
 For example, a checkout retry must create one charge while a new purchase must still succeed. Let the implementer choose how. The tester can simulate a lost response and check both orders. The reviewer can try concurrent submissions through another checkout entry point.
 
+### Cold-start full audit vs. incremental verification
+
+Keep **incremental verification** and **cold-start full audit** strictly separate:
+
+- **Incremental verification** (`send` to an existing session or a small diff brief): checks whether a specific fix resolved a specific finding. Never treat a clean incremental verification as a milestone sign-off—earlier commits and untouched dead exports are invisible inside a small patch.
+- **Cold-start full audit** (fresh sessions across distinct lineages before a milestone or release):
+  1. **Zero anchoring or example priming**: never paste prior review scores, "all green" summaries, or `e.g. <file or pattern>` hints into the brief. State only the target scope, invariants, and observable checks.
+  2. **Do not pre-exclude via Non-Goals in the brief**: list architectural invariants in the brief, and apply Non-Goals during triage after findings return—telling reviewers what to ignore up front recreates blind spots.
+  3. **Use an isolated two-commit snapshot, not `git worktree`**: local planning directories (such as `.dev/`), commit narratives, and worktree links (`git worktree list` pointing back to the main checkout) can leak prior conclusions into a cold audit. When strict isolation matters, export `base` and `head` into a fresh temporary Git repo containing only two neutral commits (`base` and `head`) and point reviewers there (note: snapshots without `node_modules` cannot run full tests, so reproduce and verify findings back in the real workspace).
+  4. **Anti-patch subtraction stop rule**: if a new round of defects lands on lines added by the previous round's fixes (check with `git blame`), stop stacking local patches and redesign state ownership instead. Stop auditing once a frozen cold-start audit yields zero new reproducible P0/P1 defects.
+
 ## 3. Rebuttal prompt
 
 When a review finding cannot be settled by reading code or running a test, send one targeted rebuttal to the *other* reviewer's existing session (or a fresh session if there was only one; never back to whoever raised it):
