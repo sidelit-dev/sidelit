@@ -7,6 +7,16 @@ import { agyQuota, claudeQuota, codexQuota } from './adapters/quota.ts'
 export const agents = { codex, agy, claude }
 export const quotas = { codex: codexQuota, agy: agyQuota, claude: claudeQuota }
 
+/** Identifies which host coding CLI spawned this command from its own process env markers. */
+export function detectCoordinatorAgent(env: NodeJS.ProcessEnv): 'codex' | 'claude' | 'agy' | null {
+  if (env.CODEX_THREAD_ID) return 'codex'
+  if (env.CLAUDE_CODE_SESSION_ID) return 'claude'
+  if (env.ANTIGRAVITY_CONVERSATION_ID) return 'agy'
+  if (env.ANTIGRAVITY_AGENT) return 'agy'
+  if (env.CLAUDECODE) return 'claude'
+  return null
+}
+
 export { type Command, dropSessionMarkers, resolveCommand } from './spawn.ts'
 export type {
   Agent,

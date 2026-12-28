@@ -7,6 +7,7 @@ export interface SessionView {
   agent: string
   title: string | null
   ownerKey: string | null
+  coordinator: string | null
   cwd: string
   model: string | null
   effort: string | null
@@ -39,6 +40,7 @@ export function viewOf(meta: Meta, live: Live | null, alive: boolean, now: numbe
     agent: meta.agent,
     title: meta.title,
     ownerKey: ownerDigest(meta.owner),
+    coordinator: meta.coordinator ?? null,
     cwd: meta.cwd,
     model: meta.lastTurn?.model ?? meta.observed?.model ?? meta.model,
     effort: meta.lastTurn?.effort ?? meta.observed?.effort ?? meta.effort,

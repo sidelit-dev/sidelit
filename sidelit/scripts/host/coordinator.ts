@@ -1,5 +1,5 @@
 // What the coordinator's environment says about it, and the session markers a sub-session must not inherit.
-import { dropSessionMarkers } from '../protocol/index.ts'
+import { detectCoordinatorAgent, dropSessionMarkers } from '../protocol/index.ts'
 
 /** Set for every sub-session's agent, so that one cannot start sub-sessions of its own. */
 export const SUB_SESSION_ENV = 'SIDELIT_SESSION'
@@ -17,6 +17,11 @@ export function reapsLeftoverProcesses(env: NodeJS.ProcessEnv): boolean {
 // Not CLAUDE_CODE_HOST_SESSION_ID: a subagent inside that coordinator owns its sub-sessions itself, on purpose.
 export function ownerOf(env: NodeJS.ProcessEnv): string | null {
   return env.CODEX_THREAD_ID || env.CLAUDE_CODE_SESSION_ID || env.ANTIGRAVITY_CONVERSATION_ID || null
+}
+
+/** Identifies which host coordinator CLI spawned this command from its own process env markers. */
+export function coordinatorOf(env: NodeJS.ProcessEnv): string | null {
+  return detectCoordinatorAgent(env)
 }
 
 export function dropCoordinatorMarkers(env: NodeJS.ProcessEnv): void {

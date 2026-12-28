@@ -39,6 +39,7 @@ export interface Meta {
   cwd: string
   title: string | null
   owner: string | null
+  coordinator?: string | null
   nativeId: string | null
   model: string | null
   effort: string | null
@@ -159,6 +160,7 @@ function validMeta(raw: unknown, id: string): raw is Meta {
   if (m.turn !== 0 && m.lastTurn === null) return false
   if (m.lastTurn !== null && (m.lastTurn as LastTurn).n !== (m.turn as number)) return false
   if (![m.model, m.effort, m.title, m.owner, m.nativeId].every((v) => v === null || str(v))) return false
+  if (m.coordinator !== undefined && m.coordinator !== null && !str(m.coordinator)) return false
   if (
     m.stallAfterSec !== null &&
     !(typeof m.stallAfterSec === 'number' && Number.isFinite(m.stallAfterSec) && m.stallAfterSec > 0)

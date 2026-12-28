@@ -51,10 +51,11 @@ async function run(argv: string[]): Promise<output.Output> {
   }
   const reaps = coordinator.reapsLeftoverProcesses(process.env)
   const owner = coordinator.ownerOf(process.env)
+  const hostCoordinator = coordinator.coordinatorOf(process.env)
   coordinator.dropCoordinatorMarkers(process.env)
 
   const { values, flags, args } = a
-  if (a.name === 'start') return start(a, reaps, owner)
+  if (a.name === 'start') return start(a, reaps, owner, hostCoordinator)
   if (a.name === 'send') return send(a, reaps)
   if (a.name === 'wait') return wait(args, flags.has('any'), int(values.timeout, 'timeout', 1, 3600), owner)
   if (a.name === 'read') {
@@ -104,7 +105,12 @@ async function ensureSent(reply: control.SendReply, stopTarget?: store.Meta, dro
   output.fail(reply.unsent.kind === 'auth' ? 'auth' : 'error', reply.unsent.detail ?? 'Prompt was not sent.')
 }
 
-async function start(a: Args, reaps: boolean, owner: string | null): Promise<output.Output> {
+async function start(
+  a: Args,
+  reaps: boolean,
+  owner: string | null,
+  hostCoordinator: string | null,
+): Promise<output.Output> {
   const text = readPrompt(a)
   const v = a.values
   if (!v.agent) output.fail('usage', `--agent is required, one of: ${AGENTS.join(', ')}.`)
@@ -125,6 +131,7 @@ async function start(a: Args, reaps: boolean, owner: string | null): Promise<out
     cwd,
     title: v.title ?? null,
     owner,
+    ...(hostCoordinator && { coordinator: hostCoordinator }),
     nativeId: v.resume ?? null,
     model: model ?? null,
     effort: effort ?? null,
