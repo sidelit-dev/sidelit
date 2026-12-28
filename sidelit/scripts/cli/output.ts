@@ -116,6 +116,26 @@ export function quotaLines(
   })
 }
 
+export function modelLines(
+  rows: Array<{
+    agent: string
+    ok: boolean
+    models?: Array<{ id: string; default?: true }>
+    error?: string
+  }>,
+): Pairs[] {
+  return rows.map((r) => {
+    const def = r.models?.find((m) => m.default)?.id
+    return [
+      ['agent', r.agent],
+      ['ok', String(r.ok)],
+      ['count', r.models ? r.models.length : undefined],
+      ['default', def],
+      ['error', r.error],
+    ]
+  })
+}
+
 export function print(out: Output, json: boolean): void {
   const blocks = (out.blocks ?? []).flatMap(blockLines)
   const lines = [

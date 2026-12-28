@@ -66,6 +66,7 @@ async function run(argv: string[]): Promise<output.Output> {
   if (a.name === 'stop') return stop(args)
   if (a.name === 'list') return list(a, owner)
   if (a.name === 'quota') return quota(args)
+  if (a.name === 'models') return models(args)
   if (a.name === 'doctor') return doctor()
   if (a.name === 'clean') return clean(a)
   if (a.name === 'version') return output.single([['version', VERSION]], 'none')
@@ -295,6 +296,14 @@ async function quota(requested: string[]): Promise<output.Output> {
   const { checkQuota } = await import('../host/quota.ts')
   const rows = await checkQuota(names)
   return { lines: output.quotaLines(rows), json: { quotas: rows }, next: 'none' }
+}
+
+async function models(requested: string[]): Promise<output.Output> {
+  const names = requested.map(normalizeAgent)
+  await requireNetwork()
+  const { listModels } = await import('../host/models.ts')
+  const rows = await listModels(names)
+  return { lines: output.modelLines(rows), json: { agents: rows }, next: 'none' }
 }
 
 async function doctor(): Promise<output.Output> {

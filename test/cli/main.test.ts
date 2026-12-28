@@ -146,7 +146,6 @@ test(
       [...start, '--permission', 'ask', '--prompt', 'Review the diff.'],
       ['read', id, '--since', '1'],
       ['read', id, '--events', '--since', '   '],
-      ['models'],
       ['answer', id, 'r1', 'accept'],
       ['toString'],
       ['constructor'],

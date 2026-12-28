@@ -97,6 +97,20 @@ export interface QuotaReport {
   error?: string
 }
 
+export interface ModelInfo {
+  id: string
+  name?: string
+  efforts?: string[]
+  default?: true
+  defaultEffort?: string
+}
+
+export interface ModelReport {
+  ok: boolean
+  models?: ModelInfo[]
+  error?: string
+}
+
 export class AgentError extends Error {
   readonly kind: ErrorKind
   constructor(kind: ErrorKind, message: string) {

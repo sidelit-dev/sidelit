@@ -11,6 +11,7 @@ const VENDORS = [
   'protocol/adapters/agy',
   'protocol/adapters/claude',
   'protocol/adapters/quota',
+  'protocol/adapters/models',
 ]
 const READS = ['host/store', 'host/control']
 
@@ -39,6 +40,14 @@ const ALLOWED = {
     'protocol/spawn',
     'protocol/adapters/claude-auth',
   ],
+  'protocol/adapters/models': [
+    'protocol/types',
+    'protocol/json',
+    'protocol/frames',
+    'protocol/rpc',
+    'protocol/spawn',
+    'protocol/adapters/claude-auth',
+  ],
   'protocol/index': ['protocol/types', 'protocol/spawn', ...VENDORS],
   'host/store': ['protocol/index'],
   'host/view': ['host/store'],
@@ -50,6 +59,7 @@ const ALLOWED = {
   'host/doctor': ['protocol/index', 'host/store', 'host/config'],
   'host/clean': ['host/store', 'host/control'],
   'host/quota': ['protocol/index', 'host/config'],
+  'host/models': ['protocol/index', 'host/config'],
   'cli/args': ['cli/output', 'host/config'],
   'cli/launch': ['host/store'],
   'cli/output': ['host/store', 'host/view'],
@@ -65,13 +75,14 @@ const ALLOWED = {
     'host/coordinator',
     'host/doctor',
     'host/quota',
+    'host/models',
     'host/view',
   ],
   'sidelit.mjs': ['cli/main'],
   'wsl.mjs': [],
 }
 
-const DYNAMIC_ONLY = { 'cli/main': ['host/clean', 'host/doctor', 'host/quota'] }
+const DYNAMIC_ONLY = { 'cli/main': ['host/clean', 'host/doctor', 'host/quota', 'host/models'] }
 const ASSETS = new Set(['package.json'])
 const MAY_NAME_VENDORS = new Set(['protocol/index', 'host/config'])
 const VENDOR = /\b(codex|agy|antigravity|claude|gemini)\b/i
