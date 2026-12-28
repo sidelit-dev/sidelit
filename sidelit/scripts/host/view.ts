@@ -1,10 +1,12 @@
 // Read-only session status projection combining persisted metadata, live progress, and worker liveness.
+import { createHash } from 'node:crypto'
 import type { LastTurn, Live, Meta, Status } from './store.ts'
 
 export interface SessionView {
   id: string
   agent: string
   title: string | null
+  ownerKey: string | null
   cwd: string
   model: string | null
   effort: string | null
@@ -27,11 +29,16 @@ export interface SessionView {
   updatedAt: string
 }
 
+function ownerDigest(owner: string | null): string | null {
+  return owner ? createHash('sha256').update(`sidelit-owner-v1:${owner}`).digest('hex').slice(0, 16) : null
+}
+
 export function viewOf(meta: Meta, live: Live | null, alive: boolean, now: number): SessionView {
   const view: SessionView = {
     id: meta.id,
     agent: meta.agent,
     title: meta.title,
+    ownerKey: ownerDigest(meta.owner),
     cwd: meta.cwd,
     model: meta.lastTurn?.model ?? meta.observed?.model ?? meta.model,
     effort: meta.lastTurn?.effort ?? meta.observed?.effort ?? meta.effort,
