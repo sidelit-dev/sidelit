@@ -369,11 +369,65 @@ async function checkAgyVersion(command: Command): Promise<QuotaReport | undefine
   }
 }
 
+async function agyPlan(command: Command): Promise<string | undefined> {
+  let cli: Cli | undefined
+  try {
+    const env: Record<string, string | null> = { AGY_CLI_DISABLE_AUTO_UPDATE: 'true' }
+    for (const key of Object.keys(process.env)) if (/^AGY_ACP_/i.test(key)) env[key] = null
+    const proc = await startCli({ command, args: ['acp'], cwd: tmpdir(), env })
+    cli = proc
+    return await new Promise<string | undefined>((resolve) => {
+      let done = false
+      const finish = (plan?: string) => {
+        if (done) return
+        done = true
+        clearTimeout(timer)
+        peer.close()
+        resolve(plan)
+      }
+      const timer = setTimeout(() => finish(), AGY_PROBE_MS)
+      const peer = connect({
+        input: proc.stdout,
+        output: proc.stdin,
+        jsonrpc: true,
+        maxFrameBytes: 16 * 1024 * 1024,
+        onNotification: () => {},
+        onRequest: (id) => peer.fail(id, { code: -32000, message: 'Unsupported during quota probe.' }),
+        onClose: () => finish(),
+      })
+      void (async () => {
+        try {
+          await peer.call('initialize', {
+            protocolVersion: 1,
+            clientInfo: { name: 'sidelit_quota', version: VERSION },
+            clientCapabilities: {},
+          })
+          const session = fields(await peer.call('session/new', { cwd: tmpdir(), mcpServers: [] }))
+          const sessionId = str(session.sessionId)
+          const tier = fields(fields(fields(session._meta).antigravity).tier)
+          const plan = str(tier.name) || str(tier.id) || undefined
+          if (sessionId) await peer.call('session/close', { sessionId }).catch(() => {})
+          finish(plan)
+        } catch {
+          finish()
+        }
+      })()
+    })
+  } catch {
+    return undefined
+  } finally {
+    await cli?.close()
+  }
+}
+
 export async function agyQuota(command: Command): Promise<QuotaReport> {
   const versionError = await checkAgyVersion(command)
   if (versionError) return versionError
   try {
-    const res = await runAgyCommand(command, ['usage', '--output-format', 'json'], AGY_PROBE_MS, MAX_AGY_BYTES)
+    const [res, plan] = await Promise.all([
+      runAgyCommand(command, ['usage', '--output-format', 'json'], AGY_PROBE_MS, MAX_AGY_BYTES),
+      agyPlan(command),
+    ])
     if (res.timedOut) return { ok: false, error: 'Timed out reading agy quota.' }
     const parsed = parseAgyUsage(res.stdout)
     const detail = res.stderr.trim().split('\n').at(-1)
@@ -381,7 +435,7 @@ export async function agyQuota(command: Command): Promise<QuotaReport> {
       return parsed && !parsed.ok
         ? parsed
         : { ok: false, error: detail || `agy usage exited with code ${res.code ?? 'unknown'}.` }
-    if (parsed) return parsed
+    if (parsed) return parsed.ok && plan ? { ...parsed, plan } : parsed
     return { ok: false, error: detail || `agy usage exited with code ${res.code ?? 'unknown'}.` }
   } catch (error) {
     return { ok: false, error: msg(error) }

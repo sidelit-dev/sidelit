@@ -6,6 +6,7 @@ import { rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { after, type TestContext, test } from 'node:test'
+import { pathToFileURL } from 'node:url'
 import type { Command } from '../../sidelit/scripts/protocol/spawn.ts'
 import { type Frame, on, type Rule, refuse, reply } from './recording-sink.ts'
 
@@ -447,7 +448,7 @@ test('claude quota ignores an out-of-order control_response for request_id 2 arr
 
 // ── Agy ──────────────────────────────────────────────────────────────────────
 
-test('agy quota runs --version then usage --output-format json without auto-update, skips disabled buckets, and ignores epoch-0 resets', {
+test('agy quota runs --version then usage --output-format json and acp without auto-update, skips disabled buckets, and ignores epoch-0 resets', {
   timeout: 30_000,
 }, async (t) => {
   const rig = oneShotRig(t, {
@@ -498,20 +499,171 @@ test('agy quota runs --version then usage --output-format json without auto-upda
 
   const report = await quotas.agy(rig.command)
   assert.equal(report.ok, true)
+  assert.equal(report.plan, undefined)
   assert.deepEqual(report.windows, [
     { label: 'gemini-5h', usedPercent: 25, leftPercent: 75, resetsAt: '2026-12-24T15:00:00.000Z' },
     { label: 'Claude Opus', usedPercent: 60, leftPercent: 40 },
   ])
 
   const launches = rig.launches()
+  assert.equal(launches.length, 3)
+  assert.deepEqual(launches[0]?.args, ['--version'])
   assert.deepEqual(
-    launches.map((each) => each.args),
-    [['--version'], ['usage', '--output-format', 'json']],
+    launches
+      .slice(1)
+      .map((each) => each.args)
+      .sort((a, b) => (a[0] ?? '').localeCompare(b[0] ?? '')),
+    [['acp'], ['usage', '--output-format', 'json']],
   )
   for (const launch of launches) {
     assert.equal(launch.env.AGY_CLI_DISABLE_AUTO_UPDATE, 'true')
     assert.equal(realpathSync.native(launch.cwd), EXPECTED_TMP)
   }
+})
+
+test('agy quota discovers plan tier via acp JSON-RPC handshake, falls back to tier.id, and closes session when sessionId is returned', {
+  timeout: 30_000,
+}, async (t) => {
+  const named = agyRig(t, {
+    usage: { stdout: agyUsageJson() },
+    acp: {
+      rules: [
+        on('initialize', [reply({ protocolVersion: 1 })]),
+        on('session/new', [
+          reply({
+            sessionId: 'sess-ultra',
+            _meta: {
+              antigravity: {
+                tier: { name: 'Google AI Ultra', id: 'g1-ultra-tier', upgradeUri: '' },
+              },
+            },
+          }),
+        ]),
+        on('session/close', [reply({})]),
+      ],
+    },
+  })
+
+  const namedReport = await quotas.agy(named.command)
+  assert.equal(namedReport.ok, true)
+  assert.equal(namedReport.plan, 'Google AI Ultra')
+  assert.deepEqual(namedReport.windows, [
+    { label: 'gemini-5h', usedPercent: 25, leftPercent: 75, resetsAt: '2026-12-24T15:00:00.000Z' },
+  ])
+
+  const launches = named.launches()
+  assert.equal(launches.length, 3)
+  assert.deepEqual(launches[0]?.args, ['--version'])
+  assert.deepEqual(
+    launches
+      .slice(1)
+      .map((each) => each.args)
+      .sort((a, b) => (a[0] ?? '').localeCompare(b[0] ?? '')),
+    [['acp'], ['usage', '--output-format', 'json']],
+  )
+  for (const launch of launches) {
+    assert.equal(launch.env.AGY_CLI_DISABLE_AUTO_UPDATE, 'true')
+    assert.equal(realpathSync.native(launch.cwd), EXPECTED_TMP)
+  }
+
+  const frames = named.acpFrames()
+  assert.deepEqual(
+    frames.map((frame) => frame.method),
+    ['initialize', 'session/new', 'session/close'],
+  )
+  for (const frame of frames) assert.equal(frame.jsonrpc, '2.0')
+  assert.equal(frames[0]?.params?.protocolVersion, 1)
+  assert.equal(realpathSync.native(String(frames[1]?.params?.cwd ?? '')), EXPECTED_TMP)
+  assert.deepEqual(frames[1]?.params?.mcpServers, [])
+  assert.deepEqual(frames[2]?.params, { sessionId: 'sess-ultra' })
+
+  for (const tier of [{ name: '', id: 'g1-pro-tier', upgradeUri: '' }, { id: 'g1-free-tier' }]) {
+    const fallback = agyRig(t, {
+      usage: { stdout: agyUsageJson() },
+      acp: {
+        rules: [
+          on('initialize', [reply({ protocolVersion: 1 })]),
+          on('session/new', [reply({ _meta: { antigravity: { tier } } })]),
+        ],
+      },
+    })
+    const fallbackReport = await quotas.agy(fallback.command)
+    assert.equal(fallbackReport.ok, true)
+    assert.equal(fallbackReport.plan, tier.id)
+    assert.deepEqual(
+      fallback.acpFrames().map((frame) => frame.method),
+      ['initialize', 'session/new'],
+    )
+  }
+})
+
+test('agy quota keeps usage ok=true with plan undefined when acp returns no tier or exits without replying', {
+  timeout: 30_000,
+}, async (t) => {
+  const noTier = agyRig(t, {
+    usage: { stdout: agyUsageJson() },
+    acp: {
+      rules: [
+        on('initialize', [reply({ protocolVersion: 1 })]),
+        on('session/new', [reply({ sessionId: 'sess-empty' })]),
+        on('session/close', [reply({})]),
+      ],
+    },
+  })
+  const noTierReport = await quotas.agy(noTier.command)
+  assert.equal(noTierReport.ok, true)
+  assert.equal(noTierReport.plan, undefined)
+  assert.deepEqual(noTierReport.windows, [
+    { label: 'gemini-5h', usedPercent: 25, leftPercent: 75, resetsAt: '2026-12-24T15:00:00.000Z' },
+  ])
+
+  const exited = agyRig(t, {
+    usage: { stdout: agyUsageJson() },
+    acp: { exitCode: 1 },
+  })
+  const exitedReport = await quotas.agy(exited.command)
+  assert.equal(exitedReport.ok, true)
+  assert.equal(exitedReport.plan, undefined)
+  assert.deepEqual(exitedReport.windows, [
+    { label: 'gemini-5h', usedPercent: 25, leftPercent: 75, resetsAt: '2026-12-24T15:00:00.000Z' },
+  ])
+})
+
+test('agy quota returns ok=false with plan undefined when usage fails even if acp returns a tier', {
+  timeout: 30_000,
+}, async (t) => {
+  const acpRules = (): Rule[] => [
+    on('initialize', [reply({ protocolVersion: 1 })]),
+    on('session/new', [
+      reply({
+        sessionId: 'sess-ultra',
+        _meta: {
+          antigravity: {
+            tier: { name: 'Google AI Ultra', id: 'g1-ultra-tier', upgradeUri: '' },
+          },
+        },
+      }),
+    ]),
+    on('session/close', [reply({})]),
+  ]
+
+  const errEnvelope = agyRig(t, {
+    usage: { stdout: JSON.stringify({ status: 'ERROR', error: { message: 'Not signed in' } }) },
+    acp: { rules: acpRules() },
+  })
+  const errReport = await quotas.agy(errEnvelope.command)
+  assert.equal(errReport.ok, false)
+  assert.equal(errReport.plan, undefined)
+  assert.equal(errReport.error, 'Not signed in')
+
+  const nonZero = agyRig(t, {
+    usage: { exitCode: 1, stderr: 'usage command failed\n' },
+    acp: { rules: acpRules() },
+  })
+  const nonZeroReport = await quotas.agy(nonZero.command)
+  assert.equal(nonZeroReport.ok, false)
+  assert.equal(nonZeroReport.plan, undefined)
+  assert.ok(nonZeroReport.error && nonZeroReport.error.length > 0)
 })
 
 test('agy quota fails with an update hint and skips usage when --version is older than 1.5.22', {
@@ -781,6 +933,7 @@ test('agy quota resolves Timed out within a bounded time even when proc.close() 
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
 interface LoggedFrame extends Frame {
+  jsonrpc?: string
   type?: string
   request?: { subtype?: string }
   args?: string[]
@@ -896,6 +1049,109 @@ function oneShotRig(
   return {
     command: { file: process.execPath, args: [script] } satisfies Command,
     launches,
+  }
+}
+
+function agyUsageJson() {
+  return JSON.stringify({
+    conversation_id: '',
+    status: 'SUCCESS',
+    num_turns: 0,
+    command: {
+      name: 'usage',
+      data: {
+        groups: [
+          {
+            name: 'Gemini Models',
+            buckets: [
+              {
+                id: 'gemini-5h',
+                remaining_fraction: 0.75,
+                reset_time: '2026-12-24T15:00:00Z',
+              },
+            ],
+          },
+        ],
+      },
+    },
+  })
+}
+
+function agyRig(
+  t: TestContext,
+  options: {
+    version?: string
+    usage?: { stdout?: string; stderr?: string; exitCode?: number }
+    acp?: { rules: Rule[] } | { exitCode: number }
+  },
+) {
+  const dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'sidelit-quota-agy-')))
+  const launchLog = join(dir, 'launches.jsonl')
+  const acpLog = join(dir, 'acp.jsonl')
+  const acpScript = join(dir, 'acp-script.json')
+  if (options.acp && 'rules' in options.acp) {
+    writeFileSync(
+      acpScript,
+      JSON.stringify({ log: acpLog, env: ['AGY_CLI_DISABLE_AUTO_UPDATE'], jsonrpc: true, rules: options.acp.rules }),
+    )
+  }
+  const script = join(dir, 'cli.mjs')
+  const usage = options.usage ?? {}
+  const acpBranch =
+    options.acp && 'rules' in options.acp
+      ? [
+          "} else if (args[0] === 'acp') {",
+          `  process.argv = [process.argv[0], ${JSON.stringify(CLI)}, ${JSON.stringify(acpScript)}, ...args]`,
+          `  await import(${JSON.stringify(pathToFileURL(CLI).href)})`,
+        ]
+      : [
+          "} else if (args[0] === 'acp') {",
+          `  process.exit(${options.acp && 'exitCode' in options.acp ? options.acp.exitCode : 0})`,
+        ]
+  writeFileSync(
+    script,
+    [
+      "import { appendFileSync } from 'node:fs'",
+      'const args = process.argv.slice(2)',
+      `appendFileSync(${JSON.stringify(launchLog)}, JSON.stringify({`,
+      '  args,',
+      '  cwd: process.cwd(),',
+      '  env: { AGY_CLI_DISABLE_AUTO_UPDATE: process.env.AGY_CLI_DISABLE_AUTO_UPDATE },',
+      "}) + '\\n')",
+      "if (args.includes('--version')) {",
+      `  process.stdout.write(${JSON.stringify(`${options.version ?? 'agy 1.5.25'}\n`)})`,
+      '  process.exit(0)',
+      ...acpBranch,
+      '} else {',
+      ...(usage.stdout !== undefined ? [`  process.stdout.write(${JSON.stringify(usage.stdout)})`] : []),
+      ...(usage.stderr !== undefined ? [`  process.stderr.write(${JSON.stringify(usage.stderr)})`] : []),
+      `  process.exit(${usage.exitCode ?? 0})`,
+      '}',
+    ].join('\n'),
+  )
+  t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }))
+
+  const launches = (): { args: string[]; cwd: string; env: Record<string, string | undefined> }[] =>
+    existsSync(launchLog)
+      ? readFileSync(launchLog, 'utf8')
+          .split('\n')
+          .filter(Boolean)
+          .map((line) => JSON.parse(line))
+      : []
+
+  const acpFrames = (): LoggedFrame[] =>
+    existsSync(acpLog)
+      ? readFileSync(acpLog, 'utf8')
+          .split('\n')
+          .filter(Boolean)
+          .map((line) => JSON.parse(line) as LoggedFrame)
+          .filter((entry) => !Array.isArray(entry.args))
+      : []
+
+  return {
+    command: { file: process.execPath, args: [script] } satisfies Command,
+    launches,
+    acpFrames,
   }
 }
 
