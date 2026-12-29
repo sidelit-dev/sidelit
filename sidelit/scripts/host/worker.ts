@@ -42,8 +42,8 @@ function reconcile(meta: store.Meta): void {
   if (last?.outcome !== undefined) {
     const logged = store.readEvents(id).some((e) => e.type === 'turn_end' && e.turn === last.n)
     if (!logged) {
-      const { outcome, kind, detail, hint, usage } = last
-      seq = append(meta, seq, 'turn_end', { outcome, kind, detail, hint, usage })
+      const { outcome, kind, detail, hint, usage, model } = last
+      seq = append(meta, seq, 'turn_end', { outcome, kind, detail, hint, usage, model })
     }
   }
   if (meta.status === 'idle' || meta.workerPid === null) return
@@ -64,8 +64,8 @@ function reconcile(meta: store.Meta): void {
   Object.assign(meta, { status: 'idle', updatedAt: now(), ...NO_WORKER })
   store.writeMeta(meta)
   if (last?.outcome === undefined && meta.lastTurn) {
-    const { outcome, kind, detail, hint } = meta.lastTurn
-    append(meta, seq, 'turn_end', { outcome, kind, detail, hint })
+    const { outcome, kind, detail, hint, model } = meta.lastTurn
+    append(meta, seq, 'turn_end', { outcome, kind, detail, hint, model })
   }
 }
 
@@ -200,7 +200,7 @@ async function crashed(error: unknown): Promise<void> {
       })
       store.writeMeta(meta)
       const seq = store.repairEventLog(id)
-      if (open) append(meta, seq, 'turn_end', { outcome: 'error', kind: 'other', detail })
+      if (open) append(meta, seq, 'turn_end', { outcome: 'error', kind: 'other', detail, model: lastTurn.model })
       if (unstarted) append(meta, seq, 'handshake_failed', { kind: 'crashed', detail })
     }
   } catch {

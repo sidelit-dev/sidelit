@@ -33,6 +33,7 @@ const NOT_INHERITED = new Set([
   'AI_AGENT',
   'WSLENV',
 ])
+const COORDINATOR = ['ANTIGRAVITY_CONVERSATION_ID', 'CODEX_THREAD_ID', 'CLAUDE_CODE_SESSION_ID', 'CLAUDECODE']
 const inherited = Object.fromEntries(
   Object.entries(process.env).filter(
     ([name]) => !NOT_INHERITED.has(name.toUpperCase()) && !name.toUpperCase().startsWith('SIDELIT_'),
@@ -490,6 +491,28 @@ test(
   },
 )
 
+test('forwards to WSL which agent is calling, and only the variables that are set', windows, async () => {
+  for (const present of [
+    ['CLAUDE_CODE_SESSION_ID', 'CLAUDECODE'],
+    ['ANTIGRAVITY_CONVERSATION_ID', 'CODEX_THREAD_ID'],
+    [],
+  ]) {
+    resetFakeWsl({ stdout: 'next: none\n' })
+    const res = await runWsl(['Ubuntu-24.04', 'list'], {
+      env: Object.fromEntries(present.map((name) => [name, `value of ${name}`])),
+    })
+    assert.equal(res.code, 0, res.stderr)
+    const env = caseInsensitiveEnv((readCapture() ?? assert.fail('fake wsl was not invoked')).env)
+    const entries = (env.get('WSLENV') ?? '').split(':')
+    for (const name of COORDINATOR) {
+      const set = present.includes(name)
+      const listed = entries.filter((entry) => entry.split('/')[0] === name)
+      assert.deepEqual(listed, set ? [`${name}/u`] : [], `WSLENV=${env.get('WSLENV')}`)
+      assert.equal(env.get(name), set ? `value of ${name}` : undefined)
+    }
+  }
+})
+
 test('safely quotes distro names containing spaces or shell metacharacters in SIDELIT_COMMAND', windows, async () => {
   const prefix = `node "${WSL_SCRIPT_POSIX}" `
   for (const distro of ['My Ubuntu 24.04', 'Ubuntu;24', 'Dev; "WSL" & test']) {
@@ -856,6 +879,7 @@ using System.Text;
 
 class FakeWsl {
   static readonly string Dir = "${escapedDir}";
+  static readonly string[] Kept = "WSLENV PATH ${COORDINATOR.join(' ')}".Split(' ');
   static readonly UTF8Encoding Utf8 = new UTF8Encoding(false);
 
   static string J(string s) {
@@ -910,7 +934,7 @@ class FakeWsl {
     foreach (DictionaryEntry e in Environment.GetEnvironmentVariables()) {
       string k = e.Key.ToString();
       string u = k.ToUpperInvariant();
-      if (!u.StartsWith("SIDELIT_") && u != "WSLENV" && u != "PATH") continue;
+      if (!u.StartsWith("SIDELIT_") && Array.IndexOf(Kept, u) < 0) continue;
       if (!first) sb.Append(',');
       first = false;
       sb.Append(J(k));

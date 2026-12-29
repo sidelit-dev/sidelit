@@ -6,6 +6,7 @@ import { connect } from '../rpc.ts'
 import { type Cli, type Command, startCli } from '../spawn.ts'
 import { type QuotaCredits, type QuotaReport, type QuotaWindow, VERSION } from '../types.ts'
 import { claudeEnv, ENTERPRISE_MCP, isClaudeSignedOut } from './claude-auth.ts'
+import { PROBE_ARGS } from './codex.ts'
 
 const PROBE_MS = 15_000
 const AGY_PROBE_MS = 20_000
@@ -60,7 +61,7 @@ function codexCredits(raw: unknown): QuotaCredits | undefined {
 export async function codexQuota(command: Command): Promise<QuotaReport> {
   let cli: Cli | undefined
   try {
-    const proc = await startCli({ command, args: ['app-server'], cwd: tmpdir() })
+    const proc = await startCli({ command, args: PROBE_ARGS, cwd: tmpdir() })
     cli = proc
     return await new Promise<QuotaReport>((resolve) => {
       let done = false

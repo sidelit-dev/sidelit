@@ -1002,16 +1002,102 @@ test(
     run.sink.turnEnd({ reason: 'done' })
     assert.equal(meta().observed?.model, 'explicit-m-2026')
 
-    // Switching from one explicit model to another while effort is explicitly set clears only observed.model.
+    // An effort chosen for one model says nothing about the next: it goes with the model it was chosen for.
     const turn4 = await openTurn(run, { text: 'switch again', model: 'explicit-b' })
-    assert.deepEqual(turn4.prompt.options, { model: 'explicit-b', effort: 'high' })
+    assert.deepEqual(turn4.prompt.options, { model: 'explicit-b' })
+    assert.equal(meta().effort, null)
     assert.equal(meta().observed?.model, undefined)
-    assert.equal(meta().observed?.effort, 'high')
-    assert.equal(viewOf(meta(), null, true, Date.now()).model, 'explicit-b')
+    assert.equal(meta().observed?.effort, undefined)
+    const midTurn4 = viewOf(meta(), null, true, Date.now())
+    assert.deepEqual([midTurn4.model, midTurn4.effort, midTurn4.requestedEffort], ['explicit-b', null, null])
     run.sink.event({ type: 'text', text: 'Done 4.' })
     run.sink.turnEnd({ reason: 'done' })
   },
 )
+
+test('a named model keeps the effort only when it is already running or comes with one', options, async (t) => {
+  const run = await folder(t).ready()
+  const finish = () => {
+    run.sink.event({ type: 'text', text: 'Done.' })
+    run.sink.turnEnd({ reason: 'done' })
+  }
+  await openTurn(run)
+  run.sink.settings({ model: 'model-a-2026', effort: 'high' })
+  finish()
+
+  const same = await openTurn(run, { model: 'model-a-2026' })
+  assert.deepEqual(same.prompt.options, { model: 'model-a-2026', effort: 'high' })
+  assert.equal(meta().effort, 'high')
+  finish()
+
+  const both = await openTurn(run, { model: 'model-b', effort: 'low' })
+  assert.deepEqual(both.prompt.options, { model: 'model-b', effort: 'low' })
+  assert.equal(meta().effort, 'low')
+  finish()
+})
+
+test('a model switch whose prompt was not sent leaves the previous model and effort chosen', options, async (t) => {
+  const run = await folder(t).ready()
+  const sending = run.handle.send({ text: 'Switch.', model: 'model-b' })
+  await until(() => run.fake.prompts.length === 1, 'the prompt')
+  run.sink.delivered()
+  run.sink.turnEnd({ reason: 'error', kind: 'config', detail: 'Prompt was not sent. No such model.', unsent: true })
+  assert.ok((await sending).unsent)
+  assert.partialDeepStrictEqual(meta(), { model: 'model-a', effort: 'high' })
+
+  const next = await openTurn(run)
+  assert.deepEqual(next.prompt.options, { model: 'model-a', effort: 'high' })
+})
+
+test('each turn records the model that ran it, in lastTurn and in its turn_end event', options, async (t) => {
+  const run = await folder(t).ready()
+  const ran = async (body: Partial<SendBody>, ...observed: string[]) => {
+    await openTurn(run, body)
+    for (const model of observed) run.sink.settings({ model })
+    run.sink.event({ type: 'text', text: 'Done.' })
+    run.sink.turnEnd({ reason: 'done' })
+    return meta().lastTurn?.model
+  }
+  const last = [
+    await ran({}, 'model-a-2026', 'model-a-fallback'),
+    await ran({ model: 'model-b' }, 'model-b-2026'),
+    await ran({}),
+    // Nobody saw what ran after this switch, but it was not the model before it.
+    await ran({ model: 'model-c' }),
+  ]
+  assert.deepEqual(last, ['model-a-fallback', 'model-b-2026', 'model-b-2026', undefined])
+  assert.deepEqual(
+    events('turn_end').map(({ model }) => model),
+    last,
+  )
+})
+
+test('cache writes and cost are recorded with the turn; usage with an impossible figure is not', options, async (t) => {
+  const run = await folder(t).ready()
+  const usage = {
+    inputTokens: 1200,
+    cachedInputTokens: 800,
+    cacheWriteInputTokens: 200,
+    cacheWrite1hInputTokens: 150,
+    outputTokens: 300,
+    costUsd: 0.0425,
+  }
+  const impossible = [
+    { costUsd: -0.01 },
+    { costUsd: Number.NaN },
+    { cacheWriteInputTokens: 1.5 },
+    { cacheWriteInputTokens: -1 },
+  ]
+  for (const wrong of [undefined, ...impossible]) {
+    await openTurn(run)
+    run.sink.usage({ ...usage, ...wrong })
+    run.sink.event({ type: 'text', text: 'Done.' })
+    run.sink.turnEnd({ reason: 'done' })
+    const expected = wrong ? undefined : usage
+    assert.deepEqual(meta().lastTurn?.usage, expected, JSON.stringify(wrong))
+    assert.deepEqual(events('turn_end').at(-1)?.usage, expected, JSON.stringify(wrong))
+  }
+})
 
 test(
   'Rule 3: late post-turn sink.settings while idle does not mutate completed lastTurn or meta.observed',

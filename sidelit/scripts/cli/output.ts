@@ -17,8 +17,10 @@ const CODE = /^(usage|busy|auth|not_found|no_network|nested|config|error)$/
 export const SESSION =
   'id agent title permission status lastTurn.n lastTurn.outcome lastTurn.kind stalled noProgressSec runningTools cleanup leftoverPid'
 export const READ = `${SESSION} model effort nativeId lastTurn.detail lastTurn.hint lastTurn.tools lastTurn.usage.inputTokens lastTurn.usage.outputTokens quietSec`
-export const SESSION_JSON = `${SESSION} ownerKey coordinator cwd model effort requestedModel requestedEffort nativeId lastTurn.startedAt lastTurn.endedAt lastTurn.tools lastTurn.usage.inputTokens lastTurn.usage.cachedInputTokens lastTurn.usage.outputTokens createdAt updatedAt`
-export const READ_JSON = `${READ} ownerKey coordinator cwd requestedModel requestedEffort lastTurn.startedAt lastTurn.endedAt lastTurn.usage.cachedInputTokens createdAt updatedAt`
+const TURN_JSON =
+  'lastTurn.startedAt lastTurn.endedAt lastTurn.model lastTurn.usage.cachedInputTokens lastTurn.usage.cacheWriteInputTokens lastTurn.usage.cacheWrite1hInputTokens lastTurn.usage.costUsd'
+export const SESSION_JSON = `${SESSION} ownerKey coordinator cwd model effort requestedModel requestedEffort nativeId ${TURN_JSON} lastTurn.tools lastTurn.usage.inputTokens lastTurn.usage.outputTokens createdAt updatedAt`
+export const READ_JSON = `${READ} ownerKey coordinator cwd requestedModel requestedEffort ${TURN_JSON} createdAt updatedAt`
 
 export const cmd = (args: string) => `${BASE} ${args}`
 const present = (v: Value) => v !== null && v !== undefined && v !== false

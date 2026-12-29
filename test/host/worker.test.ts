@@ -74,7 +74,7 @@ test('a turn whose worker died is reconciled as interrupted before the new worke
       status: 'running',
       nativeId: THREAD,
       turn: 1,
-      lastTurn: { n: 1, startedAt: new Date(Date.now() - 60_000).toISOString(), tools: 0 },
+      lastTurn: { n: 1, startedAt: new Date(Date.now() - 60_000).toISOString(), model: 'vendor-model', tools: 0 },
       workerPid: deadPid(),
       port: 9,
       token: 'f'.repeat(32),
@@ -85,7 +85,7 @@ test('a turn whose worker died is reconciled as interrupted before the new worke
   const reachable = await rig.until('the new worker fields', (meta) => meta.workerPid === rig.worker.pid)
   assert.partialDeepStrictEqual(reachable, { turn: 1, lastTurn: { n: 1, outcome: 'interrupted' } })
   const ends = readEvents(rig.id, 1).filter((event) => event.type === 'turn_end')
-  assert.partialDeepStrictEqual(ends, [{ turn: 1, outcome: 'interrupted' }])
+  assert.partialDeepStrictEqual(ends, [{ turn: 1, outcome: 'interrupted', model: 'vendor-model' }])
   await rig.until('idle', (meta) => meta.status === 'idle')
 })
 

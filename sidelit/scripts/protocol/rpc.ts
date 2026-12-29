@@ -69,6 +69,18 @@ export class RpcFailure extends Error {
 
 export { ProtocolError }
 
+/** A last request before teardown: waits for its answer, its failure, or `ms`, whichever comes first. */
+export async function farewell(peer: Peer, method: string, params: unknown, ms: number): Promise<void> {
+  const { promise, resolve } = Promise.withResolvers<void>()
+  const timer = setTimeout(resolve, ms)
+  peer.call(method, params).then(
+    () => resolve(),
+    () => resolve(),
+  )
+  await promise
+  clearTimeout(timer)
+}
+
 type Pending = {
   handlers: Parameters<Peer['request']>[2]
   written?: true

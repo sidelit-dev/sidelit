@@ -68,6 +68,11 @@ test('codex quota sends initialize, initialized, and account/rateLimits/read wit
   )
   assert.equal(JSON.stringify(sent).includes('"jsonrpc"'), false)
   assert.equal(realpathSync.native(priced.launches()[0]?.cwd ?? ''), EXPECTED_TMP)
+  assert.deepEqual(
+    priced.launches().map(({ args }) => args),
+    [['-c', 'approval_policy=on-request', '-c', 'features.plugins=false', 'app-server']],
+    'a probe loads no plugins',
+  )
 
   const unlimited = scriptRig(t, [
     on('initialize', [reply({ userAgent: 'sidelit-test/0.173.0' })]),

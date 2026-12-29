@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.5.1
+
+- **Models**: new zero-token `models [<agent>...]` command listing each CLI's models and per-model effort levels (paginated Codex `model/list`; `defaultEffort` only on the model it belongs to; Claude `overflow`, `supportsFastMode`, `supportsAutoMode`). Works on Claude installations with an enterprise MCP configuration.
+- **Usage**: `lastTurn.usage` and `turn_end.usage` add `cacheWriteInputTokens`, `cacheWrite1hInputTokens`, and Claude's whole-tree `costUsd` per turn (omitted when it cannot be told apart from restored spend, such as on the first turn after a resume). Claude token counts now include subagents. Both also carry the `model` observed in that turn.
+- **Errors and notices**: Codex rate, spend, budget, context, and missing-model failures and Claude turn and budget limits get their own kind and recovery hint; Codex reroutes and Claude rate-limit warnings, refusals, lost writes, and status messages appear as notices. Claude API error details survive a cancelled command, and `quota` shows the Antigravity plan.
+- **Sessions**: `list --json` and `read --json` add `ownerKey` and `coordinator`, also for sessions started through `wsl.mjs`. `send --model` without `--effort` no longer carries over an effort chosen for the previous model.
+- **Hygiene**: `doctor`, `models`, and `stop` close the sessions they open instead of leaving empty ones behind, and short Codex probes no longer start plugins.
+
 ## 0.5.0
 
 Initial public release of `sidelit`.

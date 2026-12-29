@@ -92,7 +92,14 @@ test('a v4 meta written to disk reads back the same with no temporary file left 
       model: 'gpt-6.3-astra',
       effort: 'high',
       tools: 3,
-      usage: { inputTokens: 1200, cachedInputTokens: 800, outputTokens: 300 },
+      usage: {
+        inputTokens: 1200,
+        cachedInputTokens: 800,
+        cacheWriteInputTokens: 200,
+        cacheWrite1hInputTokens: 150,
+        outputTokens: 300,
+        costUsd: 0.0425,
+      },
     },
     stallAfterSec: 300,
     cleanup: 'unconfirmed',
@@ -643,27 +650,33 @@ test('createSession removes the newly created session directory if writing meta.
   assert.deepEqual(fs.readdirSync(sessions), [])
 })
 
-test('readMeta returns null for malformed observed, stallAfterSec, or lastTurn.model fields', (t) => {
+test('readMeta returns null for malformed observed, stallAfterSec, lastTurn.model, or lastTurn.usage fields', (t) => {
   const { home: testHome, sessions } = isolatedHome(t, 'sidelit-store-malformed-')
   const writeRawMeta = (id: string, record: Record<string, unknown>) => {
     const dir = join(sessions, id)
     fs.mkdirSync(dir, { recursive: true })
     fs.writeFileSync(join(dir, 'meta.json'), JSON.stringify(record))
   }
-  const base = (id: string) =>
-    ({
-      ...meta(id, {
-        cwd: testHome,
-        turn: 1,
-        observed: { model: 'obs-m', effort: 'high' },
-        stallAfterSec: 300,
-        lastTurn: { n: 1, outcome: 'done', startedAt: T0, endedAt: T0, model: 'obs-m', effort: 'high', tools: 0 },
-      }),
-    }) as Record<string, unknown>
+  // Usage as 0.5.0 wrote it, without cache writes or a cost.
+  const usage = { inputTokens: 1200, cachedInputTokens: 800, outputTokens: 300 }
+  const lastTurn = {
+    n: 1,
+    outcome: 'done',
+    startedAt: T0,
+    endedAt: T0,
+    model: 'obs-m',
+    effort: 'high',
+    tools: 0,
+    usage,
+  }
+  const base = (id: string) => ({
+    ...meta(id, { cwd: testHome, turn: 1, observed: { model: 'obs-m', effort: 'high' }, stallAfterSec: 300 }),
+    lastTurn,
+  })
 
   const validId = 'codex-0000ok01'
   writeRawMeta(validId, base(validId))
-  assert.notEqual(readMeta(validId), null)
+  assert.deepEqual(readMeta(validId)?.lastTurn?.usage, usage)
 
   const badCases: [string, Record<string, unknown>][] = [
     ['codex-0000obs1', { ...base('codex-0000obs1'), observed: 42 }],
@@ -676,6 +689,7 @@ test('readMeta returns null for malformed observed, stallAfterSec, or lastTurn.m
       'codex-0000ltm1',
       { ...base('codex-0000ltm1'), lastTurn: { n: 1, outcome: 'done', startedAt: T0, tools: 0, model: [] } },
     ],
+    ['codex-0000cost', { ...base('codex-0000cost'), lastTurn: { ...lastTurn, usage: { ...usage, costUsd: -0.01 } } }],
   ]
 
   for (const [id, record] of badCases) {

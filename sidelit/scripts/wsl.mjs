@@ -137,10 +137,12 @@ const wslArgs = [
   subHelp ? '' : (cd ?? ''),
   ...forwarded,
 ]
+// Without these the Linux side cannot tell which conversation owns the session it starts.
+const COORDINATOR_MARKERS = ['ANTIGRAVITY_CONVERSATION_ID', 'CODEX_THREAD_ID', 'CLAUDE_CODE_SESSION_ID', 'CLAUDECODE']
 const wslEnv = [
   'SIDELIT_COMMAND/u',
   'SIDELIT_KEEP_ALIVE/u',
-  ...(process.env.SIDELIT_SESSION ? ['SIDELIT_SESSION/u'] : []),
+  ...['SIDELIT_SESSION', ...COORDINATOR_MARKERS].filter((name) => process.env[name]).map((name) => `${name}/u`),
 ].join(':')
 const distroArg = /^[^\s"'`$&|;<>()]+$/.test(distro)
   ? distro

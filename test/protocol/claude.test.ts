@@ -1179,26 +1179,247 @@ test('a fallback model and another permission mode are warnings; the model in us
 })
 
 test('the usage of a turn is the sum of its own results, told once before its end', opts, async (t) => {
-  const usage = (input: number, read: number, created: number, output: number) => ({
+  const usage = (input: number, read: number, created: number, oneHour: number, output: number) => ({
     input_tokens: input,
     cache_read_input_tokens: read,
     cache_creation_input_tokens: created,
+    cache_creation: { ephemeral_1h_input_tokens: oneHour, ephemeral_5m_input_tokens: created - oneHour },
     output_tokens: output,
   })
   const steps = [
     says('One.'),
-    result({ usage: usage(10, 100, 5, 20) }),
-    result({ parent_tool_use_id: 'toolu_A', usage: usage(1000, 1000, 1000, 1000) }),
+    result({ usage: usage(10, 100, 5, 4, 20) }),
+    result({ parent_tool_use_id: 'toolu_A', usage: usage(1000, 1000, 1000, 1000, 1000) }),
     says('Two.'),
   ]
-  const rig = await ended(t, [prompt(turn(steps, result({ usage: usage(3, 50, 0, 7) }))), prompt(turn([], null))])
-  assert.deepEqual(rig.sink.of('usage'), [{ inputTokens: 168, cachedInputTokens: 150, outputTokens: 27 }])
+  const rig = await ended(t, [prompt(turn(steps, result({ usage: usage(3, 50, 2, 1, 7) }))), prompt(turn([], null))])
+  assert.deepEqual(rig.sink.of('usage'), [
+    {
+      inputTokens: 170,
+      cachedInputTokens: 150,
+      cacheWriteInputTokens: 7,
+      cacheWrite1hInputTokens: 5,
+      outputTokens: 27,
+    },
+  ])
   const methods = rig.sink.calls.map(([method]) => method)
   assert.ok(methods.indexOf('usage') < methods.indexOf('turnEnd'))
   rig.session.prompt('Again.')
   await rig.sink.until('end', 2)
   assert.equal(rig.sink.of('usage').length, 1, 'a turn without a result tells no usage')
 })
+
+test('each turn reports only what it added to the totals of the whole tree of agents', opts, async (t) => {
+  const usage = spent(1, 0, 0, 1)
+  const rig = await opened(t, {}, [
+    prompt(
+      turn(
+        [
+          says('One.'),
+          result({ usage, total_cost_usd: 0.125, modelUsage: { opus: tally(10, 100, 20, 5, 0.125, { oneHour: 20 }) } }),
+          says('Two.'),
+        ],
+        result({
+          usage,
+          total_cost_usd: 0.5,
+          modelUsage: {
+            opus: tally(20, 300, 50, 15, 0.25, { oneHour: 30 }),
+            haiku: tally(100, 0, 0, 40, 0.25),
+          },
+        }),
+      ),
+    ),
+    prompt(
+      turn(
+        [],
+        result({
+          usage,
+          total_cost_usd: 0.75,
+          modelUsage: {
+            opus: tally(25, 700, 60, 20, 0.375, { oneHour: 30 }),
+            haiku: tally(100, 0, 0, 40, 0.25),
+            sonnet: tally(7, 0, 0, 3, 0.125),
+          },
+        }),
+      ),
+    ),
+  ])
+  await play(rig, 2)
+  assert.deepEqual(rig.sink.of('usage'), [
+    {
+      inputTokens: 470,
+      cachedInputTokens: 300,
+      cacheWriteInputTokens: 50,
+      cacheWrite1hInputTokens: 30,
+      outputTokens: 55,
+      costUsd: 0.5,
+    },
+    { inputTokens: 422, cachedInputTokens: 400, cacheWriteInputTokens: 10, outputTokens: 8, costUsd: 0.25 },
+  ])
+})
+
+test('a resumed session never reports the spend of earlier runs as its own', opts, async (t) => {
+  const rig = await opened(t, { resumeId: RESUME }, [
+    prompt(
+      turn(
+        [],
+        result({
+          usage: spent(10, 200, 30, 5),
+          total_cost_usd: 5,
+          modelUsage: { opus: tally(9_000, 80_000, 7_000, 600, 5) },
+        }),
+      ),
+    ),
+    prompt(
+      turn(
+        [],
+        result({
+          usage: spent(1, 0, 0, 1),
+          total_cost_usd: 5.25,
+          modelUsage: { opus: tally(9_004, 80_300, 7_000, 610, 5.25) },
+        }),
+      ),
+    ),
+  ])
+  await play(rig, 2)
+  assert.deepEqual(rig.sink.of('usage'), [
+    { inputTokens: 240, cachedInputTokens: 200, cacheWriteInputTokens: 30, outputTokens: 5 },
+    { inputTokens: 304, cachedInputTokens: 300, outputTokens: 10, costUsd: 0.25 },
+  ])
+})
+
+test('totals that drop to zero and come back are not charged to the turn that brings them back', opts, async (t) => {
+  // Every turn says the same of itself as its totals do, so that what it reports does not hang on which one is read.
+  const usage = spent(10, 200, 0, 5)
+  const own = { inputTokens: 210, cachedInputTokens: 200, outputTokens: 5 }
+  const step = (count: number, cost: number) =>
+    prompt(
+      turn(
+        [],
+        result({
+          usage,
+          total_cost_usd: cost,
+          modelUsage: { opus: tally(10 * count, 200 * count, 0, 5 * count, cost) },
+        }),
+      ),
+    )
+  const crash = prompt(
+    turn(
+      [],
+      result({
+        subtype: 'error_during_execution',
+        is_error: true,
+        result: undefined,
+        errors: ['Crashed.'],
+        usage,
+        total_cost_usd: 0,
+        modelUsage: {},
+      }),
+    ),
+  )
+
+  const fresh = await opened(t, {}, [step(1, 1), crash, step(3, 1.5), step(4, 1.75)])
+  await play(fresh, 4)
+  const [first, crashed, back, after] = fresh.sink.of('usage')
+  assert.deepEqual([first, crashed], [{ ...own, costUsd: 1 }, own])
+  const { costUsd = 0, ...tokens } = back ?? assert.fail('the turn after the crash reported no usage')
+  assert.ok(costUsd <= 0.5, `it added at most 0.5, not ${costUsd}`)
+  assert.ok(tokens.inputTokens <= 420, `it added at most 420 tokens, not ${tokens.inputTokens}`)
+  assert.deepEqual(after, { ...own, costUsd: 0.25 })
+
+  const resumed = await opened(t, { resumeId: RESUME }, [crash, step(50, 5), step(51, 5.25)])
+  await play(resumed, 3)
+  assert.deepEqual(resumed.sink.of('usage'), [own, own, { ...own, costUsd: 0.25 }])
+})
+
+test('a turn whose cost Claude does not know has none', opts, async (t) => {
+  const usage = spent(10, 40, 0, 5)
+  for (const more of [
+    { modelUsage: { opus: tally(10, 40, 0, 5, 0.5) } },
+    {
+      total_cost_usd: 0.5,
+      modelUsage: { opus: tally(8, 40, 0, 4, 0.5), custom: tally(2, 0, 0, 1, 0, { costBasis: 'unknown' }) },
+    },
+  ]) {
+    const { sink } = await ended(t, [prompt(turn([], result({ usage, ...more })))])
+    assert.deepEqual(
+      sink.of('usage'),
+      [{ inputTokens: 50, cachedInputTokens: 40, outputTokens: 5 }],
+      JSON.stringify(more),
+    )
+  }
+})
+
+test('a turn stopped by its own turn or budget limit says so and what to do', opts, async (t) => {
+  const limits = ['error_max_turns', 'error_max_budget_usd'].flatMap((subtype) =>
+    [true, false].map((is_error) => ({ subtype, is_error, result: undefined, terminal_reason: undefined })),
+  )
+  const rig = await opened(
+    t,
+    {},
+    limits.map((limit) => prompt(turn([says('Halfway.')], result(limit)))),
+  )
+  await play(rig, limits.length)
+  for (const [index, end] of rig.sink.of('turnEnd').entries()) {
+    const which = JSON.stringify(limits[index])
+    assert.partialDeepStrictEqual(end, { reason: 'error', kind: 'other' }, which)
+    assert.match(end.detail ?? '', /\S/, which)
+    assert.match(end.hint ?? '', /\S/, which)
+  }
+})
+
+test('a usage limit coming close or reached is one warning with its reset time', opts, async (t) => {
+  const limit = (status: string, rateLimitType: string, utilization: number) =>
+    frame({
+      type: 'rate_limit_event',
+      rate_limit_info: { status, resetsAt: Date.UTC(2027, 0, 1) / 1000, rateLimitType, utilization },
+    })
+  const { sink } = await ended(t, [
+    prompt(
+      turn([
+        limit('allowed', 'five_hour', 0.2),
+        limit('allowed_warning', 'five_hour', 0.85),
+        limit('allowed_warning', 'five_hour', 0.85),
+        limit('rejected', 'five_hour', 1),
+        limit('rejected', 'five_hour', 1),
+        says('Done.'),
+      ]),
+    ),
+  ])
+  const [near, reached, ...rest] = warnings(sink)
+  assert.match(near ?? '', /2027-01-01T00:00/)
+  assert.match(near ?? '', /\b85\s?%/)
+  assert.match(reached ?? '', /2027-01-01T00:00/)
+  assert.deepEqual(rest, [])
+})
+
+test(
+  'what Claude tells the person running it comes through as a warning, except plain information',
+  opts,
+  async (t) => {
+    const { sink } = await ended(t, [
+      prompt(
+        turn([
+          system('informational', { content: 'Tip: try plan mode.', level: 'info' }),
+          system('informational', { content: 'The hook is slow.', level: 'warning' }),
+          system('informational', { content: 'A hook stopped Claude.', level: 'info', prevent_continuation: true }),
+          system('session_writes_lost', { error_code: 'ENOSPC', lost: ['transcript'] }),
+          system('model_refusal_no_fallback', { original_model: 'claude-opus-5-5', content: 'Opus refused this.' }),
+          says('Done.'),
+        ]),
+      ),
+    ])
+    const told = warnings(sink)
+    assert.equal(told.length, 4, told.join('\n'))
+    for (const [index, text] of [
+      'The hook is slow.',
+      'A hook stopped Claude.',
+      'ENOSPC',
+      'Opus refused this.',
+    ].entries())
+      assert.ok(told[index]?.includes(text), `${text} in ${told[index]}`)
+  },
+)
 
 test('negative or fractional token counts in Claude results never emit invalid usage counts', opts, async (t) => {
   const isNonNegInt = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0
@@ -1797,7 +2018,9 @@ test('closing a turn still reports usage carried by its cancelled result', opts,
   ])
   await rig.sink.until(() => rig.sink.of('progress').some(({ preview }) => preview === 'Working'))
   assert.deepEqual(await rig.close(), { cleanup: 'confirmed' })
-  assert.deepEqual(rig.sink.of('usage'), [{ inputTokens: 470, cachedInputTokens: 300, outputTokens: 45 }])
+  assert.deepEqual(rig.sink.of('usage'), [
+    { inputTokens: 470, cachedInputTokens: 300, cacheWriteInputTokens: 50, outputTokens: 45 },
+  ])
   assert.equal(rig.sink.of('turnEnd').length, 0)
 })
 
@@ -2056,6 +2279,14 @@ async function ended(t: TestContext, rules: Rule[], setup?: Setup): Promise<Rig>
   return rig
 }
 
+/** Sends `count` prompts, each after the turn before it. */
+async function play(rig: Rig, count: number): Promise<void> {
+  for (let index = 1; index <= count; index++) {
+    rig.session.prompt('Go on.')
+    await rig.sink.until('end', index)
+  }
+}
+
 /** The scripted CLI behind a stand-in, so that it can fail on stderr as Claude Code does before the handshake. */
 function failing({ stderr, when }: { stderr: string; when: string }): (command: Command) => Agent {
   const code = [
@@ -2145,6 +2376,27 @@ function result(more: object = {}): Frame {
   const base = { type: 'result', subtype: 'success', is_error: false, terminal_reason: 'completed', result: 'Done.' }
   return frame({ ...base, usage: USAGE, permission_denials: [], ...more })
 }
+/** What a result says of its own tokens. */
+function spent(input: number, read: number, created: number, output: number): object {
+  return {
+    input_tokens: input,
+    cache_read_input_tokens: read,
+    cache_creation_input_tokens: created,
+    output_tokens: output,
+  }
+}
+/** What `modelUsage` says of one model since the conversation began. */
+function tally(
+  inputTokens: number,
+  cacheReadInputTokens: number,
+  cacheCreationInputTokens: number,
+  outputTokens: number,
+  costUSD: number,
+  { oneHour, costBasis }: { oneHour?: number; costBasis?: string } = {},
+): object {
+  const counts = { inputTokens, outputTokens, cacheReadInputTokens, cacheCreationInputTokens, costUSD, costBasis }
+  return { ...counts, cacheCreationEphemeral1hInputTokens: oneHour }
+}
 /** The real shape of a step cut short. */
 function aborted(reason = 'aborted_streaming'): Frame {
   const errors = ['[ede_diagnostic] result_type=user last_content_type=n/a stop_reason=null']
@@ -2164,7 +2416,10 @@ function success(id: string, response: object): object {
   return { type: 'control_response', response: { subtype: 'success', request_id: id, response } }
 }
 
-// Reading what the CLI got.
+// Reading what the sink and the CLI got.
+function warnings(sink: Rig['sink']): string[] {
+  return sink.of('event').flatMap((event) => (event.type === 'notice' && event.kind === 'warning' ? [event.text] : []))
+}
 function received(rig: Rig): Wire[] {
   return rig.frames() as unknown as Wire[]
 }

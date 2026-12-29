@@ -1,6 +1,6 @@
 // Drives a Codex app-server thread and translates its turns into ordered session facts.
-import { count, type Fields, fields, list, nonNegInt, object, str } from '../json.ts'
-import { connect, type Peer, ProtocolError, RpcFailure, type RpcId } from '../rpc.ts'
+import { count, type Fields, fields, list, nonNegInt, object, rows, str } from '../json.ts'
+import { connect, farewell, type Peer, ProtocolError, RpcFailure, type RpcId } from '../rpc.ts'
 import { type Command, startCli } from '../spawn.ts'
 import {
   type Agent,
@@ -23,7 +23,28 @@ const UNSUBSCRIBE_MS = 500
 const CONTROL_MS = 30_000
 const LOCK_RETRY_MS = [300, 800, 1_500] as const
 const LOCK_ERROR = /\b(already has an active writer|is closing)\b/i
+const MAX_MODEL_PAGES = 20
+// A marketplace clone started for plugins can outlive a short probe, and some organizations refuse the "never" policy.
+export const PROBE_ARGS = ['-c', 'approval_policy=on-request', '-c', 'features.plugins=false', 'app-server']
 const wait = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))
+
+export async function modelRows(peer: Pick<Peer, 'call'>): Promise<Fields[]> {
+  const found: Fields[] = []
+  let cursor = ''
+  for (let page = 0; page < MAX_MODEL_PAGES; page++) {
+    const reply = fields(await peer.call('model/list', { includeHidden: false, ...(cursor && { cursor }) }))
+    found.push(...rows(reply.data))
+    const next = str(reply.nextCursor)
+    if (!next || next === cursor) break
+    cursor = next
+  }
+  return found
+}
+
+export const effortsOf = (row: Fields): string[] =>
+  rows(row.supportedReasoningEfforts)
+    .map((each) => str(each.reasoningEffort))
+    .filter(Boolean)
 
 async function isolatedConfig(peer: HandshakePeer, cwd: string, webSearch: boolean) {
   let reply: Fields
@@ -122,6 +143,8 @@ async function handshake(peer: HandshakePeer, options: OpenOptions) {
           ...params,
           threadSource: 'user',
           developerInstructions: instructions,
+          // A sign-in check must not leave an empty thread in the person's history.
+          ...(options.checkSignIn && { ephemeral: true }),
         }),
         forked: false,
       }
@@ -155,18 +178,30 @@ async function handshake(peer: HandshakePeer, options: OpenOptions) {
   return { opened, nativeId, forked: result.forked }
 }
 
+// Neither a reset nor another account brings these back, so they are not quota.
+const EXHAUSTED = new Map([
+  [
+    'contextWindowExceeded',
+    'The context window of this session is full. Continue in a fresh session with a shorter brief.',
+  ],
+  [
+    'sessionBudgetExceeded',
+    'The budget of this session is spent. Continue in a fresh session, or raise the Codex budget.',
+  ],
+])
+
 function failure(raw: unknown): TurnEnd {
   const error = fields(raw)
   const info = error.codexErrorInfo ?? fields(error.data).codexErrorInfo
   const [variant, data] = Object.entries(fields(info))[0] ?? [str(info)]
+  const detail = str(error.message) || str(raw) || variant || 'Codex reported a turn failure.'
+  const exhausted = EXHAUSTED.get(variant)
+  if (exhausted) return { reason: 'error', kind: 'other', detail, hint: exhausted }
   let kind: TurnEnd['kind'] = 'provider'
   if (variant === 'unauthorized' || fields(data).httpStatusCode === 401) kind = 'auth'
-  else if (variant === 'usageLimitExceeded') kind = 'quota'
-  return {
-    reason: 'error',
-    kind,
-    detail: str(error.message) || str(raw) || variant || 'Codex reported a turn failure.',
-  }
+  else if (/^(usageLimit|rateLimit|\w+SpendLimit)Exceeded$/.test(variant)) kind = 'quota'
+  else if (variant === 'modelNotFound') kind = 'config'
+  return { reason: 'error', kind, detail }
 }
 
 function fileDetail(changes: unknown) {
@@ -210,6 +245,9 @@ function open(command: Command, options: OpenOptions, sink: Sink): Session {
   let lastUsageTotal: { in: number; out: number } | undefined = options.priorUsage
     ? { in: options.priorUsage.inputTokens, out: options.priorUsage.outputTokens }
     : undefined
+  let threadModel = ''
+  let threadEffort = ''
+  let rerouted = false
   let pendingTitle: string | undefined
   let titleTurnStarted = false
   let handshakeStep = 'starting Codex'
@@ -250,6 +288,8 @@ function open(command: Command, options: OpenOptions, sink: Sink): Session {
   function settings(p: Fields, asked?: Turn['requested']) {
     const model = str(p.model)
     const effort = str(p.reasoningEffort) || str(p.effort)
+    if (model) threadModel = model
+    if (effort) threadEffort = effort
     if (model || effort) sink.settings({ ...(model && { model }), ...(effort && { effort }) })
     if ((model && asked?.model && model !== asked.model) || (effort && asked?.effort && effort !== asked.effort))
       sink.event({
@@ -411,9 +451,11 @@ function open(command: Command, options: OpenOptions, sink: Sink): Session {
             }
           : { in: count(last.inputTokens), out: count(last.outputTokens) }
       }
+      const written = count(current.usage?.cacheWriteInputTokens) + count(last.cacheWriteInputTokens)
       current.usage = {
         inputTokens: count(current.usage?.inputTokens) + count(last.inputTokens),
         cachedInputTokens: count(current.usage?.cachedInputTokens) + count(last.cachedInputTokens),
+        ...(written > 0 && { cacheWriteInputTokens: written }),
         outputTokens: count(current.usage?.outputTokens) + count(last.outputTokens),
       }
       return
@@ -427,6 +469,15 @@ function open(command: Command, options: OpenOptions, sink: Sink): Session {
     if (method === 'turn/started') {
       identified(current, id)
       settings(fields(p.turn), current.requested)
+    } else if (method === 'model/rerouted') {
+      const to = str(p.toModel)
+      const why = str(p.reason)
+      const text = `Codex rerouted this turn from ${str(p.fromModel)} to ${to}${why && ` (${why})`}.`
+      sink.event({ type: 'notice', kind: 'warning', text })
+      if (to) {
+        rerouted = true
+        sink.settings({ model: to })
+      }
     } else if (method === 'error') {
       const error = failure(p.error)
       if (p.willRetry === true) sink.event({ type: 'notice', kind: 'provider_retry', text: error.detail ?? '' })
@@ -564,6 +615,53 @@ function open(command: Command, options: OpenOptions, sink: Sink): Session {
       disconnect(e instanceof AgentError ? e : new AgentError(kind, message(e)))
     })
 
+  /** The default effort of a model that lacks the thread's current one, which Codex would otherwise keep using. */
+  async function replacementEffort(model: string): Promise<string | undefined> {
+    const row = (await modelRows(peer).catch(() => [])).find((each) => each.model === model || each.id === model)
+    const efforts = row ? effortsOf(row) : []
+    return efforts.length && !efforts.includes(threadEffort) ? str(row?.defaultReasoningEffort) : undefined
+  }
+
+  function startTurn(current: Turn, text: string, requested: Turn['requested']) {
+    peer.request(
+      'turn/start',
+      { threadId, input: [{ type: 'text', text }], ...requested },
+      {
+        onWritten() {
+          const early = current.beforeWrite
+          current.beforeWrite = undefined
+          for (const frame of early ?? []) frame()
+        },
+        onReply(reply) {
+          clearTimeout(startTimer)
+          startTimer = undefined
+          sink.progress({})
+          if (turn !== current) return
+          if ('error' in reply) {
+            current.beforeWrite = undefined
+            current.beforeId = undefined
+            if (!stopping) sink.delivered()
+            return finish(current, { ...failure(reply.error), unsent: true })
+          }
+          const result = fields(reply.result)
+          const id = turnId(result)
+          if (!id) {
+            current.beforeWrite = undefined
+            current.beforeId = undefined
+            return disconnect(new AgentError('protocol', 'Codex did not confirm the running turn ID.'))
+          }
+          current.beforeWrite = undefined
+          identified(current, id)
+          sink.delivered()
+          settings(result, requested)
+          const pending = current.beforeId
+          current.beforeId = undefined
+          for (const fn of pending ?? []) fn()
+        },
+      },
+    )
+  }
+
   let closing: Promise<Closed> | undefined
   async function close(): Promise<Closed> {
     stopping = true
@@ -577,15 +675,7 @@ function open(command: Command, options: OpenOptions, sink: Sink): Session {
     }
     if (grace) await grace
     // Release Codex's active writer lock cleanly before tearing down the app-server process.
-    if (peer && threadId && !silent) {
-      let timer: ReturnType<typeof setTimeout> | undefined
-      const timeout = new Promise<void>((resolve) => {
-        timer = setTimeout(resolve, UNSUBSCRIBE_MS)
-      })
-      await Promise.race([peer.call('thread/unsubscribe', { threadId }).catch(() => {}), timeout]).finally(() =>
-        clearTimeout(timer),
-      )
-    }
+    if (peer && threadId && !silent) await farewell(peer, 'thread/unsubscribe', { threadId }, UNSUBSCRIBE_MS)
     peer?.close()
     const cli = await started.catch(() => undefined)
     return cli ? cli.close() : { cleanup: 'confirmed' }
@@ -607,43 +697,19 @@ function open(command: Command, options: OpenOptions, sink: Sink): Session {
         current.beforeId = undefined
         disconnect(new AgentError('provider', 'Codex did not answer turn/start within 30 seconds.'))
       }, CONTROL_MS).unref()
-      peer.request(
-        'turn/start',
-        { threadId, input: [{ type: 'text', text }], ...requested },
-        {
-          onWritten() {
-            const early = current.beforeWrite
-            current.beforeWrite = undefined
-            for (const frame of early ?? []) frame()
-          },
-          onReply(reply) {
-            clearTimeout(startTimer)
-            startTimer = undefined
-            sink.progress({})
-            if (turn !== current) return
-            if ('error' in reply) {
-              current.beforeWrite = undefined
-              current.beforeId = undefined
-              if (!stopping) sink.delivered()
-              return finish(current, { ...failure(reply.error), unsent: true })
-            }
-            const result = fields(reply.result)
-            const id = turnId(result)
-            if (!id) {
-              current.beforeWrite = undefined
-              current.beforeId = undefined
-              return disconnect(new AgentError('protocol', 'Codex did not confirm the running turn ID.'))
-            }
-            current.beforeWrite = undefined
-            identified(current, id)
-            sink.delivered()
-            settings(result, requested)
-            const pending = current.beforeId
-            current.beforeId = undefined
-            for (const fn of pending ?? []) fn()
-          },
-        },
-      )
+      if (rerouted) {
+        // The reroute was for one turn; the thread itself still has its own model.
+        rerouted = false
+        if (threadModel) sink.settings({ model: threadModel })
+      }
+      const { model, effort } = requested ?? {}
+      if (!model || effort || !threadEffort || model === threadModel) return startTurn(current, text, requested)
+      void replacementEffort(model).then((replacement) => {
+        if (turn !== current || silent) return
+        // Never sent: this only lets close() stop waiting for the turn.
+        if (stopping) return finish(current, { reason: 'done' })
+        startTurn(current, text, { model, ...(replacement && { effort: replacement }) })
+      })
     },
     close() {
       closing ??= close().finally(() => {

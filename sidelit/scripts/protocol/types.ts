@@ -1,7 +1,7 @@
 // The contract between the host layer and every vendor CLI adapter.
 
 /** Single source of truth for the skill's protocol client version. */
-export const VERSION = '0.5.0'
+export const VERSION = '0.5.1'
 
 /** Maximum characters accepted for a single reply or thought buffer. */
 export const MAX_TEXT_CHARS = 200_000
@@ -47,7 +47,18 @@ export type Closed =
   | { cleanup: 'unconfirmed'; root: 'exited' }
   | { cleanup: 'unconfirmed'; root: 'alive'; rootPid: number }
 
-export type Usage = { inputTokens: number; cachedInputTokens?: number; outputTokens: number }
+/** Tokens and cost of one turn. inputTokens counts cache reads and cache writes too. */
+export interface Usage {
+  inputTokens: number
+  outputTokens: number
+  cachedInputTokens?: number
+  /** Total cache-creation input tokens (included in inputTokens). */
+  cacheWriteInputTokens?: number
+  /** Subset of cacheWriteInputTokens billed at the 1h (2x) tier; remainder is 5m (1.25x). */
+  cacheWrite1hInputTokens?: number
+  /** CLI's own whole-tree USD cost delta for this turn (including subagents), when reliably known. */
+  costUsd?: number
+}
 
 export interface Sink {
   ready(session: { nativeId: string; resumable: boolean }): void
@@ -103,6 +114,10 @@ export interface ModelInfo {
   efforts?: string[]
   default?: true
   defaultEffort?: string
+  /** Listed by the CLI outside its main picker, such as older models. */
+  overflow?: true
+  supportsFastMode?: true
+  supportsAutoMode?: true
 }
 
 export interface ModelReport {

@@ -1583,6 +1583,14 @@ test(
       },
     ]
 
+    const usage = {
+      inputTokens: 100,
+      cachedInputTokens: 40,
+      cacheWriteInputTokens: 30,
+      cacheWrite1hInputTokens: 10,
+      outputTokens: 20,
+      costUsd: 0.0425,
+    }
     for (const f of fixtures) {
       stageRawSession(
         home,
@@ -1608,7 +1616,7 @@ test(
             model: 'gpt-5.4-observed',
             effort: 'high',
             tools: 2,
-            usage: { inputTokens: 100, cachedInputTokens: 40, outputTokens: 20 },
+            usage,
           },
           stallAfterSec: null,
           cleanup: 'confirmed',
@@ -1652,16 +1660,16 @@ test(
       assert.equal(item.lastTurn?.startedAt, '2026-12-20T10:00:10.000Z')
       assert.equal(item.lastTurn?.endedAt, '2026-12-20T10:00:45.000Z')
       assert.equal(item.lastTurn?.tools, 2)
-      assert.equal(item.lastTurn?.usage?.inputTokens, 100)
-      assert.equal(item.lastTurn?.usage?.cachedInputTokens, 40)
-      assert.equal(item.lastTurn?.usage?.outputTokens, 20)
+      assert.equal(item.lastTurn?.model, 'gpt-5.4-observed')
+      assert.deepEqual(item.lastTurn?.usage, usage)
     }
     assertNoLeakedSecrets(listJson, listJsonRes.stdout)
 
     const listText = await runCli(['list', '--all', '--limit', '2'], { env })
     assert.equal(listText.code, 0, listText.stderr)
     assert.equal(listText.stderr, '')
-    for (const forbidden of ['total=', 'createdAt=', 'requestedModel=', 'port=', 'token=', 'owner=']) {
+    const jsonOnly = ['total=', 'createdAt=', 'requestedModel=', 'lastTurn.model', 'cacheWrite', 'costUsd']
+    for (const forbidden of [...jsonOnly, 'port=', 'token=', 'owner=']) {
       assert.equal(listText.stdout.includes(forbidden), false, `list text leaked ${forbidden}:\n${listText.stdout}`)
     }
 
@@ -1686,7 +1694,8 @@ test(
     assert.equal(entry.nativeId, newest.nativeId)
     assert.equal(entry.lastTurn?.startedAt, '2026-12-20T10:00:10.000Z')
     assert.equal(entry.lastTurn?.endedAt, '2026-12-20T10:00:45.000Z')
-    assert.equal(entry.lastTurn?.usage?.cachedInputTokens, 40)
+    assert.equal(entry.lastTurn?.model, 'gpt-5.4-observed')
+    assert.deepEqual(entry.lastTurn?.usage, usage)
     assertNoLeakedSecrets(readJson, readJsonRes.stdout)
   },
 )
@@ -2877,8 +2886,9 @@ interface EnrichedSessionJson {
     outcome?: string
     startedAt?: string
     endedAt?: string
+    model?: string
     tools?: number
-    usage?: { inputTokens?: number; cachedInputTokens?: number; outputTokens?: number }
+    usage?: Record<string, number>
   }
 }
 

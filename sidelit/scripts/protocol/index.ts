@@ -36,5 +36,6 @@ export type {
   Session,
   Sink,
   TurnEnd,
+  Usage,
 } from './types.ts'
 export { AgentError, MAX_TEXT_CHARS, VERSION } from './types.ts'

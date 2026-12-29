@@ -62,7 +62,13 @@ export function viewOf(meta: Meta, live: Live | null, alive: boolean, now: numbe
     const lastTurn: LastTurn =
       meta.turn === 0
         ? { n: 0, outcome: 'error', kind: 'crashed', hint: 'Start a new session.', ...started }
-        : { n: meta.turn, outcome: 'interrupted', hint: 'Check the session before continuing.', ...started }
+        : {
+            n: meta.turn,
+            outcome: 'interrupted',
+            hint: 'Check the session before continuing.',
+            ...started,
+            ...(meta.lastTurn?.model && { model: meta.lastTurn.model }),
+          }
     return { ...view, status: 'idle', lastTurn }
   }
   if (meta.status !== 'running' || !alive || !live || live.turn !== meta.turn) return view

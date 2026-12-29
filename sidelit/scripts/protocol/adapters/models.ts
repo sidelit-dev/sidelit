@@ -2,14 +2,16 @@
 import { tmpdir } from 'node:os'
 import { openFrames, ProtocolError } from '../frames.ts'
 import { type Fields, fields, list, str } from '../json.ts'
-import { connect } from '../rpc.ts'
+import { connect, farewell } from '../rpc.ts'
 import { type Cli, type Command, startCli } from '../spawn.ts'
 import { type ModelInfo, type ModelReport, VERSION } from '../types.ts'
 import { claudeEnv, ENTERPRISE_MCP, isClaudeSignedOut } from './claude-auth.ts'
+import { effortsOf, modelRows, PROBE_ARGS } from './codex.ts'
 
 const PROBE_MS = 15_000
 const AGY_PROBE_MS = 20_000
 const DRAIN_MS = 500
+const CLOSE_MS = 500
 const MAX_FRAME_BYTES = 16 * 1024 * 1024
 const PLACEHOLDER_MODEL = /^MODEL_PLACEHOLDER(?:_|$)/
 
@@ -26,7 +28,7 @@ async function drainStderr(proc: Cli, error?: Error): Promise<string> {
 export async function codexModels(command: Command): Promise<ModelReport> {
   let cli: Cli | undefined
   try {
-    const proc = await startCli({ command, args: ['app-server'], cwd: tmpdir() })
+    const proc = await startCli({ command, args: PROBE_ARGS, cwd: tmpdir() })
     cli = proc
     return await new Promise<ModelReport>((resolve) => {
       let done = false
@@ -61,17 +63,13 @@ export async function codexModels(command: Command): Promise<ModelReport> {
             capabilities: { experimentalApi: true },
           })
           peer.notify('initialized')
-          const raw = fields(await peer.call('model/list', { includeHidden: false }))
           const models: ModelInfo[] = []
-          for (const entry of list(raw.data)) {
-            const item = fields(entry)
+          for (const item of await modelRows(peer)) {
             if (item.hidden === true) continue
             const id = str(item.model) || str(item.id)
             if (!id) continue
             const name = str(item.displayName)
-            const efforts = list(item.supportedReasoningEfforts)
-              .map((e) => str(fields(e).reasoningEffort))
-              .filter(Boolean)
+            const efforts = effortsOf(item)
             const defaultEffort = str(item.defaultReasoningEffort)
             models.push({
               id,
@@ -140,6 +138,8 @@ export async function agyModels(command: Command): Promise<ModelReport> {
             clientCapabilities: {},
           })
           const session = fields(await peer.call('session/new', { cwd: tmpdir(), mcpServers: [] }))
+          const sessionId = str(session.sessionId)
+          if (sessionId) await farewell(peer, 'session/close', { sessionId }, CLOSE_MS)
           const options = list(session.configOptions).map(fields)
           const modelOpt = options.find((o) => o.category === 'model' || o.id === 'model')
           const effortOpt = options.find(
@@ -173,7 +173,8 @@ export async function agyModels(command: Command): Promise<ModelReport> {
               ...found.filter((e) => !effortOrder.includes(e)),
             ]
             const efforts = [...new Set(ordered)]
-            const defaultEffort = currentEffort && efforts.includes(currentEffort) ? currentEffort : undefined
+            // The CLI reports only the effort of the model it has selected.
+            const defaultEffort = id === currentModel && efforts.includes(currentEffort) ? currentEffort : undefined
             models.push({
               id,
               ...(name && { name }),
@@ -220,25 +221,30 @@ function parseClaudeModels(rawModels: unknown[]): ModelInfo[] {
       ...(name && { name }),
       ...(efforts.length > 0 && { efforts }),
       ...(id === defaultResolved && { default: true }),
+      ...(item.overflow === true && { overflow: true }),
+      ...(item.supportsFastMode === true && { supportsFastMode: true }),
+      ...(item.supportsAutoMode === true && { supportsAutoMode: true }),
     })
   }
   return models
+}
+
+/** The effort in the settings is that of the model they select, and says nothing of the others. */
+function withAppliedEffort(models: ModelInfo[], settings: Fields): ModelInfo[] {
+  const { model, effort } = fields(settings.applied)
+  const defaultEffort = str(effort)
+  return models.map((each) =>
+    each.id === model && each.efforts?.includes(defaultEffort) ? { ...each, defaultEffort } : each,
+  )
 }
 
 async function probeClaudeOnce(command: Command, enterprise: boolean): Promise<ModelReport | 'relaunch'> {
   let cli: Cli | undefined
   try {
     const args = [
-      '--output-format',
-      'stream-json',
-      '--input-format',
-      'stream-json',
-      '--verbose',
-      '--permission-mode',
-      'plan',
-      '--no-session-persistence',
-      '--strict-mcp-config',
-      ...(enterprise ? [] : ['--mcp-config', '{"mcpServers":{}}']),
+      ...['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose'],
+      ...['--setting-sources', 'user', '--permission-mode', 'plan', '--no-session-persistence'],
+      ...(enterprise ? ['--disallowedTools', 'mcp__*'] : ['--strict-mcp-config']),
     ]
     const proc = await startCli({ command, args, cwd: tmpdir(), env: claudeEnv() })
     cli = proc
@@ -251,7 +257,10 @@ async function probeClaudeOnce(command: Command, enterprise: boolean): Promise<M
         frames.close()
         resolve(report)
       }
-      const timer = setTimeout(() => finish({ ok: false, error: 'Timed out reading Claude Code models.' }), PROBE_MS)
+      let models: ModelInfo[] | undefined
+      // An older CLI may never answer get_settings; its models are still good.
+      const failed = (error: string) => finish(models ? { ok: true, models } : { ok: false, error })
+      const timer = setTimeout(() => failed('Timed out reading Claude Code models.'), PROBE_MS)
       const frames = openFrames({
         input: proc.stdout,
         output: proc.stdin,
@@ -259,6 +268,11 @@ async function probeClaudeOnce(command: Command, enterprise: boolean): Promise<M
         onFrame: (frame: Fields) => {
           if (frame.type !== 'control_response') return true
           const resp = fields(frame.response)
+          if (models) {
+            if (resp.request_id !== 'models-settings') return true
+            finish({ ok: true, models: withAppliedEffort(models, fields(resp.response)) })
+            return false
+          }
           if (resp.subtype === 'error') {
             finish({ ok: false, error: str(resp.error) || 'Claude Code rejected initialize.' })
             return false
@@ -268,8 +282,13 @@ async function probeClaudeOnce(command: Command, enterprise: boolean): Promise<M
             finish({ ok: false, error: 'Claude Code is not signed in. Run claude login in a terminal.' })
             return false
           }
-          finish({ ok: true, models: parseClaudeModels(list(inner.models)) })
-          return false
+          models = parseClaudeModels(list(inner.models))
+          frames.write({
+            type: 'control_request',
+            request_id: 'models-settings',
+            request: { subtype: 'get_settings' },
+          })
+          return true
         },
         onClose: (error) => {
           if (done) return
@@ -279,7 +298,7 @@ async function probeClaudeOnce(command: Command, enterprise: boolean): Promise<M
             const detail = [error?.message ?? 'Claude Code connection closed.', stderr.slice(-400)]
               .filter(Boolean)
               .join('\n')
-            finish({ ok: false, error: detail })
+            failed(detail)
           })
         },
       })

@@ -3,11 +3,10 @@ import { randomBytes } from 'node:crypto'
 import fs from 'node:fs'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
-import type { Permission } from '../protocol/index.ts'
+import type { Permission, Usage } from '../protocol/index.ts'
 
 export type Status = 'starting' | 'running' | 'idle'
 export type Outcome = 'done' | 'stopped' | 'interrupted' | 'error'
-export type Usage = { inputTokens: number; cachedInputTokens?: number; outputTokens: number }
 export type EventRecord = { seq: number; ts: string; turn: number; type: string; [field: string]: unknown }
 export type Live = {
   turn: number
@@ -125,19 +124,23 @@ function readWhole<T>(file: string, parse: (text: string) => T): T | undefined {
   }
 }
 
+export function validUsage(raw: unknown): raw is Usage {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return false
+  const u = raw as Record<string, unknown>
+  return (
+    isInt(u.inputTokens, 0) &&
+    isInt(u.outputTokens, 0) &&
+    [u.cachedInputTokens, u.cacheWriteInputTokens, u.cacheWrite1hInputTokens].every(
+      (v) => v === undefined || isInt(v, 0),
+    ) &&
+    (u.costUsd === undefined || (typeof u.costUsd === 'number' && Number.isFinite(u.costUsd) && u.costUsd >= 0))
+  )
+}
+
 function validLastTurn(raw: unknown): boolean {
   if (raw === null) return true
   if (typeof raw !== 'object' || Array.isArray(raw)) return false
   const l = raw as Record<string, unknown>
-  const u = l.usage
-  const usageOk =
-    u === undefined ||
-    (typeof u === 'object' &&
-      u !== null &&
-      !Array.isArray(u) &&
-      isInt((u as Usage).inputTokens, 0) &&
-      isInt((u as Usage).outputTokens, 0) &&
-      ((u as Usage).cachedInputTokens === undefined || isInt((u as Usage).cachedInputTokens, 0)))
   return (
     isInt(l.n, 0) &&
     str(l.startedAt) &&
@@ -146,7 +149,7 @@ function validLastTurn(raw: unknown): boolean {
     (l.outcome === undefined || ['done', 'stopped', 'interrupted', 'error'].includes(l.outcome as string)) &&
     [l.endedAt, l.kind, l.detail, l.hint, l.model, l.effort].every((v) => v === undefined || str(v)) &&
     (l.endedAt === undefined || Number.isFinite(Date.parse(l.endedAt as string))) &&
-    usageOk
+    (l.usage === undefined || validUsage(l.usage))
   )
 }
 

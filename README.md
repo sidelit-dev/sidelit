@@ -93,6 +93,7 @@ Every command prints `name=value` lines plus a `next:` hint, or a single JSON li
 | `stop` | `stop <id>...` | Cancel active turn, terminate the process group and enumerable descendants at teardown time, and report `cleanup=confirmed\|unconfirmed` when closing a live worker (verifies `taskkill /T /F` exit `0` plus root-process exit on Windows, and process-group + enumerable descendant exit on POSIX; processes that escaped the observable parent-child tree cannot be guaranteed) |
 | `list` | `list [--all] [--limit <n>]` | List coordinator's sessions (or all with `--all`; default `20`) |
 | `quota` | `quota [<agent>...]` | Probe live rate-limit windows and credits without spending tokens |
+| `models` | `models [<agent>...]` | List each CLI's models and effort levels (`--json`) without spending tokens |
 | `clean` | `clean [--days <n>] [--dry-run]` | Prune old idle sessions (default `30` days; skips active, busy, unconfirmed with a live leftover PID, and invalid) |
 | `doctor` | `doctor` | Check Node, `config.json`, CLI versions/sign-in, network sandbox, sessions dir, and leftover PIDs |
 | `version` | `version` (`--version` / `-v`) | Print `sidelit` version |

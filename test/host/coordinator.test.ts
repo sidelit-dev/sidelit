@@ -86,7 +86,6 @@ test('non-shared CLAUDE_CODE_* vars are dropped only when a Claude parent marker
   }
   dropCoordinatorMarkers(withoutParent)
   assert.deepEqual(withoutParent, {
-    CLAUDE_CODE_SESSION_ID: 'session-1',
     CLAUDE_CODE_CUSTOM: 'keep-me',
     CLAUDE_CODE_CLIENT_CERT: 'C:\\certs\\client.pem',
     CLAUDE_CODE_CLIENT_KEY: 'C:\\certs\\client.key',

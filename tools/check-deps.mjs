@@ -39,6 +39,7 @@ const ALLOWED = {
     'protocol/rpc',
     'protocol/spawn',
     'protocol/adapters/claude-auth',
+    'protocol/adapters/codex',
   ],
   'protocol/adapters/models': [
     'protocol/types',
@@ -47,6 +48,7 @@ const ALLOWED = {
     'protocol/rpc',
     'protocol/spawn',
     'protocol/adapters/claude-auth',
+    'protocol/adapters/codex',
   ],
   'protocol/index': ['protocol/types', 'protocol/spawn', ...VENDORS],
   'host/store': ['protocol/index'],

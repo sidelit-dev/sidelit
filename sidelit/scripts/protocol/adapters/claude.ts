@@ -1,7 +1,7 @@
 // Drives Claude Code through its stream-json protocol and translates its turns into ordered session facts.
 import { randomUUID } from 'node:crypto'
 import { type Frames, openFrames, ProtocolError } from '../frames.ts'
-import { count, type Fields, fields, list, object, str } from '../json.ts'
+import { count, type Fields, fields, list, num, object, str } from '../json.ts'
 import { type Cli, type Command, startCli } from '../spawn.ts'
 import {
   type Agent,
@@ -12,6 +12,7 @@ import {
   type Session,
   type Sink,
   type TurnEnd,
+  type Usage,
 } from '../types.ts'
 import { claudeEnv, ENTERPRISE_MCP, isClaudeSignedOut } from './claude-auth.ts'
 
@@ -31,7 +32,7 @@ type Turn = {
   cancelled?: boolean
   lifecycleError?: string
   signIn?: 'auth' | 'denied'
-  usage?: Parameters<Sink['usage']>[0]
+  usage?: Usage
 }
 
 const failed = (kind: ErrorKind, detail: string, hint?: string): TurnEnd =>
@@ -61,6 +62,14 @@ const LIMIT_LINES = [
   /^Claude AI usage limit reached\|\d+/,
   /all available accounts have exhausted a shared session or weekly usage limit/i,
 ]
+// Limits the person set for a run, not a fault of the protocol or the service.
+const RUN_LIMITS = new Map<string, [detail: string, hint: string]>([
+  ['error_max_turns', ['Claude reached the maximum number of turns.', 'Send a follow-up to let it continue.']],
+  [
+    'error_max_budget_usd',
+    ['Claude reached the maximum budget in USD.', 'Raise the budget limit, or continue in a fresh session.'],
+  ],
+])
 const SIGN_IN = 'Run claude in a terminal and sign in with /login.'
 const CHECK_SETTINGS = 'Choose readonly permission, or check the Claude settings and account.'
 const TOO_OLD = 'This Claude Code is too old for this client. Update Claude Code.'
@@ -130,6 +139,8 @@ function outcome(turn: Turn): TurnEnd {
       ? failed('other', 'The turn was aborted.')
       : failed('protocol', 'Claude went idle without a result.')
   if (str(last.terminal_reason).startsWith('aborted')) return failed('other', 'The turn was aborted.')
+  const limit = RUN_LIMITS.get(str(last.subtype))
+  if (limit) return failed('other', list(last.errors).map(String).join('; ') || limit[0], limit[1])
   const isError =
     last.is_error === true ||
     last.is_error === 'true' ||
@@ -151,6 +162,58 @@ function outcome(turn: Turn): TurnEnd {
     'protocol',
     str(last.result) || errors || `Unexpected Claude result subtype "${str(last.subtype) || 'missing'}".`,
   )
+}
+
+/** Tokens and cost of the whole tree since the conversation began, subagents included; every result restates them. */
+type Totals = { cost: number; input: number; cached: number; written: number; written1h: number; output: number }
+const NOTHING: Totals = { cost: 0, input: 0, cached: 0, written: 0, written1h: 0, output: 0 }
+
+function totalsOf(result: Fields): Totals | undefined {
+  const cost = num(result.total_cost_usd)
+  if (cost === undefined || cost < 0) return undefined
+  const models = Object.values(fields(result.modelUsage)).map(fields)
+  const sum = (key: string) => models.reduce((total, each) => total + count(each[key]), 0)
+  const cached = sum('cacheReadInputTokens')
+  const written = sum('cacheCreationInputTokens')
+  return {
+    cost,
+    input: sum('inputTokens') + cached + written,
+    cached,
+    written,
+    written1h: sum('cacheCreationEphemeral1hInputTokens'),
+    output: sum('outputTokens'),
+  }
+}
+
+/** Claude prices a model it does not know at a guess. */
+const isGuessed = (result: Fields) =>
+  Object.values(fields(result.modelUsage)).some((each) => fields(each).costBasis === 'unknown')
+
+const tokens = (t: Omit<Totals, 'cost'>): Usage => ({
+  inputTokens: t.input,
+  cachedInputTokens: t.cached,
+  ...(t.written > 0 && { cacheWriteInputTokens: t.written }),
+  ...(t.written1h > 0 && { cacheWrite1hInputTokens: t.written1h }),
+  outputTokens: t.output,
+})
+
+function limitNotice(info: Fields): string | undefined {
+  const { status, resetsAt } = info
+  if (status !== 'allowed_warning' && status !== 'rejected') return undefined
+  const name = str(info.rateLimitType).replaceAll('_', ' ')
+  // Sent as a fraction, though its type does not promise the unit.
+  const used = num(info.utilization)
+  const what = status === 'rejected' ? 'has reached' : 'is close to'
+  const at = typeof resetsAt === 'number' ? new Date(resetsAt * 1000) : undefined
+  return [
+    `Claude ${what} its ${name && `${name} `}usage limit`,
+    status === 'allowed_warning' && used !== undefined && ` (${Math.round(used > 1 ? used : used * 100)}% used)`,
+    status === 'rejected' && info.isUsingOverage === true && ' and now uses extra usage',
+    at && Number.isFinite(at.getTime()) && `. It resets at ${at.toISOString()}`,
+    '.',
+  ]
+    .filter(Boolean)
+    .join('')
 }
 
 function open(command: Command, options: OpenOptions, sink: Sink): Session {
@@ -175,6 +238,9 @@ function open(command: Command, options: OpenOptions, sink: Sink): Session {
   let requestedModel: string | undefined
   let effort: string | undefined
   let lastMode = mode
+  let limitSeen = ''
+  // A resumed conversation restores its earlier totals, so what this process spent is unknown until it has told one.
+  let totals: Totals | undefined = options.resumeId ? undefined : NOTHING
   let startup: Fields | undefined
   let draft = ''
   let thinking = ''
@@ -324,6 +390,7 @@ function open(command: Command, options: OpenOptions, sink: Sink): Session {
     if (type === 'assistant') return assistant(frame)
     if (type === 'user') return toolResults(fields(frame.message).content)
     if (type === 'result') return result(frame)
+    if (type === 'rate_limit_event') return limited(fields(frame.rate_limit_info))
     if (type === 'command_lifecycle') return lifecycle(str(frame.command_uuid), str(frame.state))
     if (type === 'system') system(frame)
   }
@@ -460,12 +527,42 @@ function open(command: Command, options: OpenOptions, sink: Sink): Session {
     if (!object(frame.usage)) return
     const used = frame.usage
     const cached = count(used.cache_read_input_tokens)
-    const input = count(used.input_tokens) + cached + count(used.cache_creation_input_tokens)
-    turn.usage = {
-      inputTokens: count(turn.usage?.inputTokens) + input,
-      cachedInputTokens: count(turn.usage?.cachedInputTokens) + cached,
-      outputTokens: count(turn.usage?.outputTokens) + count(used.output_tokens),
+    const written = count(used.cache_creation_input_tokens)
+    turn.usage = tokens({
+      input: count(turn.usage?.inputTokens) + count(used.input_tokens) + cached + written,
+      cached: count(turn.usage?.cachedInputTokens) + cached,
+      written: count(turn.usage?.cacheWriteInputTokens) + written,
+      written1h:
+        count(turn.usage?.cacheWrite1hInputTokens) + count(fields(used.cache_creation).ephemeral_1h_input_tokens),
+      output: count(turn.usage?.outputTokens) + count(used.output_tokens),
+    })
+  }
+
+  /** What the turn added to the totals, or its own main loop alone when there is nothing to compare them with. */
+  function spent(ended: Turn): Usage | undefined {
+    if (!ended.last) return ended.usage
+    const before = totals
+    const after = totalsOf(ended.last)
+    // A crashed result may carry zeroes: taken as a start, they would charge all earlier turns to the next one.
+    totals = after && (after.cost > 0 || before?.cost === 0) ? after : undefined
+    if (!before || !after) return ended.usage
+    const added = { ...after }
+    for (const key of Object.keys(added) as (keyof Totals)[]) {
+      added[key] -= before[key]
+      if (added[key] < 0) return ended.usage
     }
+    const usage = added.input + added.output > 0 ? tokens(added) : ended.usage
+    if (!usage || isGuessed(ended.last)) return usage
+    return { ...usage, costUsd: Math.round(added.cost * 1e9) / 1e9 }
+  }
+
+  function limited(info: Fields) {
+    const text = limitNotice(info)
+    // Claude repeats the event whenever the percentage moves.
+    const seen = [info.status, info.rateLimitType, info.resetsAt].join()
+    if (!text || seen === limitSeen) return
+    limitSeen = seen
+    sink.event({ type: 'notice', kind: 'warning', text })
   }
 
   function lifecycle(uuid: string, state: string) {
@@ -538,6 +635,19 @@ function open(command: Command, options: OpenOptions, sink: Sink): Session {
         text: `Claude switched from ${str(frame.original_model)} to ${model}.`,
       })
       sink.settings({ model })
+    } else if (subtype === 'model_refusal_no_fallback') {
+      const text = str(frame.content) || `${str(frame.original_model) || 'Claude'} refused the request.`
+      sink.event({ type: 'notice', kind: 'warning', text })
+    } else if (subtype === 'informational') {
+      // Claude itself shows level "info" only in its transcript view.
+      const text = str(frame.content)
+      if (text.trim() && (frame.level !== 'info' || frame.prevent_continuation === true))
+        sink.event({ type: 'notice', kind: 'warning', text })
+    } else if (subtype === 'session_writes_lost') {
+      const lost = list(frame.lost).map(String)
+      const gap = lost.includes('transcript') ? ' Resuming this session may miss part of the conversation.' : ''
+      const text = `Claude could not save ${lost.join(' and ') || 'session files'} (${str(frame.error_code)}).${gap}`
+      sink.event({ type: 'notice', kind: 'warning', text })
     }
   }
 
@@ -546,7 +656,8 @@ function open(command: Command, options: OpenOptions, sink: Sink): Session {
     const ended = turn
     turn = undefined
     thinking = ''
-    if (ended.usage) sink.usage(ended.usage)
+    const usage = spent(ended)
+    if (usage) sink.usage(usage)
     if (stopping) return wound?.()
     const notice = ended.replied ? uncheckedNotice(ended) : undefined
     let end: TurnEnd = notice ? { reason: 'done' } : outcome(ended)

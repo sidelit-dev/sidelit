@@ -1,6 +1,6 @@
 {
   "name": "sidelit",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "private": true,
   "description": "Cross-model code review and delegation through the coding CLIs you already use.",
   "license": "MIT",

@@ -758,7 +758,7 @@ test('a turn reports the usage its prompt reply carries, and never a usage_updat
   // A count the program did not give may be a key without a value.
   const reported = sink.of('usage').map((each) => JSON.parse(JSON.stringify(each)))
   assert.deepEqual(reported, [
-    { inputTokens: 1_050, cachedInputTokens: 900, outputTokens: 100 },
+    { inputTokens: 1_050, cachedInputTokens: 900, cacheWriteInputTokens: 50, outputTokens: 100 },
     { inputTokens: 30, outputTokens: 20 },
   ])
   const order = sink.calls.flatMap(([method]) => (['delivered', 'usage', 'turnEnd'].includes(method) ? method : []))
@@ -951,6 +951,23 @@ test('closing a turn still reports usage carried by the cancelled prompt reply',
   assert.deepEqual(await rig.close(), { cleanup: 'confirmed' })
   assert.deepEqual(rig.sink.of('usage'), [{ inputTokens: 500, cachedInputTokens: 400, outputTokens: 40 }])
   assert.equal(rig.sink.of('turnEnd').length, 0)
+})
+
+test('closing also closes the session in a program that offers it, without waiting long for it', opts, async (t) => {
+  const closing = async (capabilities: object, answer: Rule) => {
+    const rig = await opened(t, { capabilities }, [answer])
+    const asked = performance.now()
+    assert.deepEqual(await rig.close(), { cleanup: 'confirmed' })
+    return { ms: performance.now() - asked, told: rig.frames('session/close').map(({ params }) => params) }
+  }
+  const offers = { sessionCapabilities: { close: {} } }
+  const plain = await closing({ sessionCapabilities: {} }, on('session/close', [reply({})]))
+  assert.deepEqual(plain.told, [])
+  const answers = await closing(offers, on('session/close', [reply({})]))
+  assert.deepEqual(answers.told, [{ sessionId: SESSION }])
+  const silent = await closing(offers, on('session/close'))
+  assert.deepEqual(silent.told, [{ sessionId: SESSION }])
+  assert.ok(silent.ms - plain.ms < 2_000, `${silent.ms} ms instead of ${plain.ms} ms`)
 })
 
 test('a program that ignores the cancel is killed after five seconds', opts, async (t) => {

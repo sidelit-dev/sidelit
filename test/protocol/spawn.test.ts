@@ -323,6 +323,21 @@ test('dropSessionMarkers strips CODEX_INTERNAL_ORIGINATOR_OVERRIDE', () => {
   })
 })
 
+test("a Claude session id that arrives without Claude's other markers is still dropped", opts, async (t) => {
+  // As in WSL, where only the forwarded variables arrive.
+  const alone = { CLAUDE_CODE_SESSION_ID: 'sess-1', CLAUDE_CODE_MAX_OUTPUT_TOKENS: '4096' }
+  const env: NodeJS.ProcessEnv = { ...alone }
+  dropSessionMarkers(env)
+  assert.deepEqual(env, { CLAUDE_CODE_MAX_OUTPUT_TOKENS: '4096' })
+
+  const { dir, script, report } = workspace(t)
+  setEnv(t, { CLAUDECODE: undefined, CLAUDE_CODE_ENTRYPOINT: undefined, ...alone })
+  await startCli({ command: fakeCli, args: [script()], cwd: dir })
+  const seen = (await report()).env
+  assert.equal(seen.CLAUDE_CODE_SESSION_ID, undefined)
+  assert.equal(seen.CLAUDE_CODE_MAX_OUTPUT_TOKENS, '4096')
+})
+
 test('a service no agent launched passes on every setting of the person, spelled as it was', opts, async (t) => {
   const { dir, script, report } = workspace(t)
   setEnv(t, {

@@ -2,7 +2,7 @@
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { count, fields, nonNegInt, type Fields as ObjectValue, rows, optStr as string } from '../json.ts'
-import { connect, type Peer, ProtocolError, type RpcError, type RpcId } from '../rpc.ts'
+import { connect, farewell, type Peer, ProtocolError, type RpcError, type RpcId } from '../rpc.ts'
 import { type Cli, type Command, startCli } from '../spawn.ts'
 import {
   type Agent,
@@ -22,6 +22,7 @@ export { fields, optStr as string } from '../json.ts'
 type Usage = Parameters<Sink['usage']>[0]
 
 const CONTROL_MS = 30_000
+const CLOSE_MS = 500
 const append = (text: string, chunk: string): string =>
   text + chunk.slice(0, Math.max(0, MAX_TEXT_CHARS + 1 - text.length))
 
@@ -38,6 +39,7 @@ function parseUsage(used: ObjectValue): Usage | undefined {
     inputTokens,
     outputTokens,
     ...(nonNegInt(used.cachedReadTokens) && { cachedInputTokens: used.cachedReadTokens }),
+    ...(count(used.cachedWriteTokens) > 0 && { cacheWriteInputTokens: count(used.cachedWriteTokens) }),
   }
 }
 
@@ -106,6 +108,7 @@ function open(
   let temp: string | undefined
   let sessionId: string | undefined
   let ready = false
+  let closable = false
   let noOutputHint: string | undefined
   let closing = false
   let silent = false
@@ -288,8 +291,9 @@ function open(
     const setup = dialect.session?.(result, permission, warn)
     noOutputHint = setup?.noOutputHint
     const caps = fields(result.agentCapabilities)
-    const resume = fields(caps.sessionCapabilities).resume
-    const canResume = resume != null && resume !== false
+    const offers = (name: string) => (fields(caps.sessionCapabilities)[name] ?? false) !== false
+    closable = offers('close')
+    const canResume = offers('resume')
     const resumable = canResume || caps.loadSession === true
     if (resumeId && !resumable)
       return fail(new AgentError('session_lost', 'This agent cannot reopen the saved session.'))
@@ -684,6 +688,8 @@ function open(
     }
     beforeWrite = undefined
     await started
+    // Otherwise the agent may keep an empty conversation, or subagents that outlive this process.
+    if (closable && sessionId && !silent) await farewell(peer, 'session/close', { sessionId }, CLOSE_MS)
     const result = (await cli?.close()) ?? { cleanup: 'confirmed' as const }
     if (result.cleanup === 'confirmed' || result.root === 'exited') await cli?.drained
     if (!silent) {

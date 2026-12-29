@@ -159,13 +159,14 @@ export function startSession(options: SessionOptions): SessionHandle {
     turnThreadTotal = undefined
     commentary = preview = ''
     save()
-    const { outcome, kind, detail, hint, usage } = turn
+    const { outcome, kind, detail, hint, usage, model } = turn
     write('turn_end', {
       outcome,
       kind,
       detail,
       hint,
       usage,
+      model,
       ...(meta.nativeId && { nativeId: meta.nativeId }),
       ...(threadTotal && { threadTotal }),
     })
@@ -319,13 +320,7 @@ export function startSession(options: SessionOptions): SessionHandle {
       if (changed) save()
     }),
     usage: guard((usage, threadTotal) => {
-      if (!turnOpen || !meta.lastTurn) return
-      if (
-        ![usage.inputTokens, usage.outputTokens].every((n) => Number.isSafeInteger(n) && n >= 0) ||
-        (usage.cachedInputTokens !== undefined &&
-          (!Number.isSafeInteger(usage.cachedInputTokens) || usage.cachedInputTokens < 0))
-      )
-        return
+      if (!turnOpen || !meta.lastTurn || !store.validUsage(usage)) return
       meta.lastTurn.usage = usage
       turnThreadTotal = threadTotal
     }),
@@ -399,9 +394,16 @@ export function startSession(options: SessionOptions): SessionHandle {
       try {
         turnPrevSelection = prevSelection
         if (body.model !== undefined && body.model !== meta.model) {
+          // Naming the model that already runs is no switch: what was observed of it still holds.
+          if (body.model !== meta.observed?.model) {
+            clearObserved('model')
+            if (body.effort === undefined) {
+              // Effort levels differ by model, so one chosen for the old model must not follow to the new one.
+              meta.effort = null
+              clearObserved('effort')
+            }
+          }
           meta.model = body.model
-          clearObserved('model')
-          if (meta.effort === null && body.effort === undefined) clearObserved('effort')
         }
         if (body.effort !== undefined && body.effort !== meta.effort) {
           meta.effort = body.effort

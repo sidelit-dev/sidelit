@@ -88,6 +88,15 @@ test('checkSignIn probes sign-in via account/read during handshake; omitting it 
   }
 })
 
+test('a sign-in check leaves no thread behind, while an ordinary session keeps its own', opts, async (t) => {
+  const check = await opened(t, { checkSignIn: true }, [
+    on('account/read', [reply({ account: { type: 'chatgpt' }, requiresOpenaiAuth: true })]),
+  ])
+  assert.equal(check.frames('thread/start')[0]?.params?.ephemeral, true)
+  const ordinary = await opened(t)
+  assert.equal('ephemeral' in (ordinary.frames('thread/start')[0]?.params ?? {}), false)
+})
+
 test("a sub-session runs without the person's MCP servers, plugins and web search", opts, async (t) => {
   const loginShell = process.platform === 'win32' ? { allow_login_shell: false } : {}
   for (const resumeId of [undefined, THREAD]) {
@@ -634,6 +643,13 @@ test('a retry is a notice; a failure is told once, by the end of the turn and it
     ['unauthorized', 'auth'],
     [http(401), 'auth'],
     ['usageLimitExceeded', 'quota'],
+    ['rateLimitExceeded', 'quota'],
+    ['apiKeySpendLimitExceeded', 'quota'],
+    ['projectSpendLimitExceeded', 'quota'],
+    ['organizationSpendLimitExceeded', 'quota'],
+    ['modelNotFound', 'config'],
+    ['contextWindowExceeded', 'other'],
+    ['sessionBudgetExceeded', 'other'],
     ['tooManyDenials', 'provider'],
     ['cyberPolicy', 'provider'],
     ['serverOverloaded', 'provider'],
@@ -654,7 +670,63 @@ test('a retry is a notice; a failure is told once, by the end of the turn and it
     session.prompt('Again.')
     await sink.until('end', index + 2)
     assert.deepEqual(sink.trace.slice(-2), ['delivered', `end error/${kind}`], JSON.stringify(info))
-    assert.match(sink.of('turnEnd').at(-1)?.detail ?? '', new RegExp(`failure ${index}`))
+    const { detail = '', hint = '' } = sink.of('turnEnd').at(-1) ?? {}
+    assert.match(detail, new RegExp(`failure ${index}`))
+    // Neither goes away by asking this thread again.
+    if (info === 'contextWindowExceeded' || info === 'sessionBudgetExceeded') assert.match(hint, /fresh.*session/i)
+  }
+})
+
+test('a reroute is a warning that names both models, and is not blamed on the next turn', opts, async (t) => {
+  const rerouted = { fromModel: 'gpt-6.2-sol', toModel: 'gpt-6.2-mini', reason: 'highRiskCyberActivity' }
+  const { session, sink } = await opened(t, {}, [
+    turn([note('model/rerouted', { turnId: 'turn-1', ...rerouted }), completed()]),
+    turn([completed('turn-2')], 'turn-2'),
+  ])
+  /** The model last reported before the end of the latest turn. */
+  const model = () => {
+    const end = sink.calls.findLastIndex(([method]) => method === 'turnEnd')
+    return sink.calls.slice(0, end).findLast((call) => call[0] === 'settings' && call[1].model)?.[1]
+  }
+  session.prompt('First.')
+  await sink.until('end', 1)
+  assert.partialDeepStrictEqual(model(), { model: 'gpt-6.2-mini' })
+  session.prompt('Second.')
+  await sink.until('end', 2)
+  assert.partialDeepStrictEqual(model(), { model: 'gpt-6.2-sol' })
+
+  assert.deepEqual(sink.trace, ['ready', 'delivered', 'notice warning', 'end done', 'delivered', 'end done'])
+  for (const name of [/gpt-6\.2-sol/, /gpt-6\.2-mini/]) assert.match(JSON.stringify(sink.of('event')), name)
+})
+
+test('a new model without an effort does not inherit one that it cannot run', opts, async (t) => {
+  const listed = on('model/list', [
+    reply({
+      data: [
+        listedModel('gpt-6.2-sol', ['medium', 'high'], 'medium'),
+        listedModel('gpt-6.2-astra', ['high', 'xhigh'], 'xhigh'),
+        listedModel('gpt-6.2-mini', ['low', 'medium'], 'low'),
+      ],
+      nextCursor: null,
+    }),
+  ])
+  // The thread opens as gpt-6.2-sol with effort high.
+  for (const [label, options, rules, effort, lists] of [
+    ['the new model supports it', { model: 'gpt-6.2-astra' }, [listed], undefined, 1],
+    ['the new model does not', { model: 'gpt-6.2-mini' }, [listed], 'low', 1],
+    ['the models cannot be listed', { model: 'gpt-6.2-mini' }, [on('model/list', [refuse('down')])], undefined, 1],
+    ['an effort was asked for', { model: 'gpt-6.2-mini', effort: 'medium' }, [listed], 'medium', 0],
+    ['the model is the same', { model: 'gpt-6.2-sol' }, [listed], undefined, 0],
+    ['no model was named', {}, [listed], undefined, 0],
+  ] as const) {
+    const { session, sink, frames } = await opened(t, {}, [...rules, turn([completed()])])
+    session.prompt('Go on.', options)
+    await sink.until('end')
+    assert.deepEqual(sink.trace, ['ready', 'delivered', 'end done'], label)
+    const { params = {} } = frames('turn/start')[0] ?? {}
+    assert.equal(params.effort, effort, label)
+    if ('model' in options) assert.equal(params.model, options.model, label)
+    assert.equal(frames('model/list').length, lists, label)
   }
 })
 
@@ -726,6 +798,32 @@ test('a turn reports the sum of its own token counts once, before its end', opts
   const order = sink.calls.flatMap(([method]) => (['delivered', 'usage', 'turnEnd'].includes(method) ? method : []))
   assert.deepEqual(order, ['delivered', 'usage', 'turnEnd', 'delivered', 'turnEnd'], 'a turn without counts has none')
 })
+
+test(
+  'cache writes are summed over the turn as a part of its input, and left out when there are none',
+  opts,
+  async (t) => {
+    const used = (turnId: string, inputTokens: number, written: number | undefined, total: number): Frame => {
+      const last = { inputTokens, cachedInputTokens: 100, cacheWriteInputTokens: written, outputTokens: 10 }
+      const sum = { inputTokens: total, cachedInputTokens: 0, outputTokens: total / 10 }
+      return note('thread/tokenUsage/updated', { turnId, tokenUsage: { total: sum, last } })
+    }
+    const { session, sink } = await opened(t, {}, [
+      turn([used('turn-1', 1_000, 300, 1_000), used('turn-1', 1_200, 50, 2_200), completed()]),
+      turn([used('turn-2', 500, 0, 2_700), completed('turn-2')], 'turn-2'),
+      turn([used('turn-3', 400, undefined, 3_100), completed('turn-3')], 'turn-3'),
+    ])
+    for (const count of [1, 2, 3]) {
+      session.prompt('Go on.')
+      await sink.until('end', count)
+    }
+    assert.deepEqual(sink.of('usage'), [
+      { inputTokens: 2_200, cachedInputTokens: 200, cacheWriteInputTokens: 350, outputTokens: 20 },
+      { inputTokens: 500, cachedInputTokens: 100, outputTokens: 10 },
+      { inputTokens: 400, cachedInputTokens: 100, outputTokens: 10 },
+    ])
+  },
+)
 
 test(
   'stale thread/tokenUsage/updated frames with an unchanged total are deduplicated across turns',
@@ -1433,6 +1531,12 @@ function approval(id: string, params?: object): Frame {
     reason: 'It needs the network.',
     ...params,
   })
+}
+
+/** One row of model/list. */
+function listedModel(id: string, efforts: string[], defaultReasoningEffort: string) {
+  const supportedReasoningEfforts = efforts.map((reasoningEffort) => ({ reasoningEffort }))
+  return { model: id, id, displayName: id, supportedReasoningEfforts, defaultReasoningEffort, hidden: false }
 }
 
 /** A configuration with these MCP servers, each turned on by a layer of this type. */
