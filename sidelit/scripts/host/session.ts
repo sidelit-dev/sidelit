@@ -159,13 +159,14 @@ export function startSession(options: SessionOptions): SessionHandle {
     turnThreadTotal = undefined
     commentary = preview = ''
     save()
-    const { outcome, kind, detail, hint, usage, model } = turn
+    const { outcome, kind, detail, hint, usage, context, model } = turn
     write('turn_end', {
       outcome,
       kind,
       detail,
       hint,
       usage,
+      ...(context && { context }),
       model,
       ...(meta.nativeId && { nativeId: meta.nativeId }),
       ...(threadTotal && { threadTotal }),
@@ -324,6 +325,10 @@ export function startSession(options: SessionOptions): SessionHandle {
       meta.lastTurn.usage = usage
       turnThreadTotal = threadTotal
     }),
+    context: guard((fill) => {
+      if (!turnOpen || !meta.lastTurn || !store.validContext(fill)) return
+      meta.lastTurn.context = fill
+    }),
     turnEnd: guard((end) => {
       if (!turnOpen) return
       if (phase === 'stopping') return finishTurn({ ...stopEnding, ...(end.detail && { detail: end.detail }) })
@@ -361,6 +366,7 @@ export function startSession(options: SessionOptions): SessionHandle {
   const session = agent.open(
     {
       cwd: meta.cwd,
+      ...(meta.addDirs?.length && { addDirs: meta.addDirs }),
       permission: meta.permission,
       resumeId: meta.nativeId ?? undefined,
       title: meta.title ?? undefined,

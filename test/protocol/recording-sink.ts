@@ -32,6 +32,7 @@ export class RecordingSink implements Sink {
   progress = this.#recorder('progress')
   settings = this.#recorder('settings')
   usage = this.#recorder('usage')
+  context = this.#recorder('context')
   turnEnd = this.#recorder('turnEnd')
   closed = this.#recorder('closed')
 

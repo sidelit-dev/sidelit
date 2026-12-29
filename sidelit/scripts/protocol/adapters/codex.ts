@@ -6,6 +6,7 @@ import {
   type Agent,
   AgentError,
   type Closed,
+  type ContextFill,
   MAX_TEXT_CHARS,
   type OpenOptions,
   type Session,
@@ -46,7 +47,7 @@ export const effortsOf = (row: Fields): string[] =>
     .map((each) => str(each.reasoningEffort))
     .filter(Boolean)
 
-async function isolatedConfig(peer: HandshakePeer, cwd: string, webSearch: boolean) {
+async function isolatedConfig(peer: HandshakePeer, cwd: string, webSearch: boolean, addDirs?: string[]) {
   let reply: Fields
   try {
     reply = fields(await peer.call('config/read', { cwd }))
@@ -59,6 +60,12 @@ async function isolatedConfig(peer: HandshakePeer, cwd: string, webSearch: boole
   const overrides: Fields = { 'features.plugins': false, 'features.apps': false }
   if (!webSearch) overrides.web_search = 'disabled'
   if (process.platform === 'win32') overrides.allow_login_shell = false
+  if (addDirs?.length) {
+    const existing = list(fields(config.sandbox_workspace_write).writable_roots).filter(
+      (d): d is string => typeof d === 'string' && d.length > 0,
+    )
+    overrides['sandbox_workspace_write.writable_roots'] = [...new Set([...existing, ...addDirs])]
+  }
   for (const [name, server] of Object.entries(fields(config.mcp_servers))) {
     if (!/^[A-Za-z0-9_-]+$/.test(name) || !object(server))
       throw new AgentError('config', `Cannot isolate MCP server "${name}".`)
@@ -131,7 +138,7 @@ async function handshake(peer: HandshakePeer, options: OpenOptions) {
     approvalPolicy,
     sandbox,
     ...(write && { approvalsReviewer: reviewer }),
-    config: await isolatedConfig(peer, options.cwd, options.webSearch === true),
+    config: await isolatedConfig(peer, options.cwd, options.webSearch === true, options.addDirs),
   }
   const instructions =
     'You are a headless sub-session. Report your findings in your reply.' +
@@ -225,6 +232,7 @@ type Turn = {
   requested?: { model?: string; effort?: string }
   error?: TurnEnd
   usage?: Usage
+  context?: ContextFill
   hasTotal?: boolean
 }
 
@@ -312,6 +320,7 @@ function open(command: Command, options: OpenOptions, sink: Sink): Session {
           ? { inputTokens: lastUsageTotal.in, outputTokens: lastUsageTotal.out }
           : undefined,
       )
+    if (current.context) sink.context(current.context)
     if (!stopping) sink.turnEnd(end)
   }
 
@@ -386,6 +395,32 @@ function open(command: Command, options: OpenOptions, sink: Sink): Session {
       )
       return
     }
+    if (type === 'contextCompaction') {
+      if (done) sink.event({ type: 'notice', kind: 'compacted', text: 'Codex compacted the conversation context.' })
+      return
+    }
+    if (type === 'collabAgentToolCall') {
+      const tool = str(item.tool) || 'agent'
+      const status = str(item.status) || 'completed'
+      const model = str(item.model)
+      const text = done ? `Subagent ${tool} ${status}.` : `Subagent ${tool}${model ? ` (${model})` : ''} started.`
+      sink.event({ type: 'notice', kind: 'subagent', text })
+      return
+    }
+    if (type === 'subAgentActivity') {
+      const priorActivity = items.get(key)
+      if (!done || !priorActivity) {
+        const kind = str(item.kind) || 'activity'
+        const agentPath = str(item.agentPath)
+        sink.event({
+          type: 'notice',
+          kind: 'subagent',
+          text: `Subagent ${kind}${agentPath ? ` (${agentPath})` : ''}.`,
+        })
+      }
+      if (key) items.set(key, { name: type, detail: '', done })
+      return
+    }
     const prior = items.get(key)
     if (!key || prior?.done || (prior && !done)) return
     const name = type === 'mcpToolCall' ? `mcp:${str(item.server)}/${str(item.tool)}` : type
@@ -437,7 +472,13 @@ function open(command: Command, options: OpenOptions, sink: Sink): Session {
         return
       }
       const last = fields(usage.last)
+      const contextWindow =
+        nonNegInt(usage.modelContextWindow) && usage.modelContextWindow > 0 ? usage.modelContextWindow : undefined
       if (!nonNegInt(last.inputTokens) || p.threadId !== threadId || (id && id !== current.id)) return
+      if (contextWindow) {
+        const ctxUsed = nonNegInt(last.totalTokens) ? last.totalTokens : last.inputTokens + count(last.outputTokens)
+        current.context = { used: ctxUsed, size: contextWindow }
+      }
       if (nonNegInt(total.inputTokens)) {
         const nextTotal = { in: total.inputTokens, out: count(total.outputTokens) }
         if (lastUsageTotal && nextTotal.in <= lastUsageTotal.in && nextTotal.out <= lastUsageTotal.out) return
@@ -457,6 +498,25 @@ function open(command: Command, options: OpenOptions, sink: Sink): Session {
         cachedInputTokens: count(current.usage?.cachedInputTokens) + count(last.cachedInputTokens),
         ...(written > 0 && { cacheWriteInputTokens: written }),
         outputTokens: count(current.usage?.outputTokens) + count(last.outputTokens),
+      }
+      return
+    }
+    if (method === 'thread/compacted') {
+      sink.progress({})
+      if (p.threadId === threadId)
+        sink.event({ type: 'notice', kind: 'compacted', text: 'Codex compacted the conversation context.' })
+      return
+    }
+    if (method === 'collabAgentToolCall' || method === 'subAgentActivity') {
+      sink.progress({})
+      if (!p.threadId || p.threadId === threadId) {
+        const label = str(p.tool) || str(p.kind) || 'activity'
+        const status = str(p.status)
+        sink.event({
+          type: 'notice',
+          kind: 'subagent',
+          text: `Subagent ${label}${status ? ` ${status}` : ''}.`,
+        })
       }
       return
     }

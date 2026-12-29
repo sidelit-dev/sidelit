@@ -33,14 +33,14 @@ Match effort, parallelism, and review depth to risk and budget. Skip delegation 
 ## 4. Commands
 
 ```bash
-node "<skill>/scripts/sidelit.mjs" start --agent <codex|agy|claude> --cwd "<dir>" --title "[Project] Topic" --prompt-file <file>
+node "<skill>/scripts/sidelit.mjs" start --agent <codex|agy|claude> --cwd "<dir>" [--add-dir "<dir>"]... --title "[Project] Topic" --prompt-file <file>
 node "<skill>/scripts/sidelit.mjs" wait <id>... --timeout <seconds>
 node "<skill>/scripts/sidelit.mjs" read <id>
 node "<skill>/scripts/sidelit.mjs" send <id> --prompt-file <file>
 node "<skill>/scripts/sidelit.mjs" stop <id>...
 ```
 
-Also available: `list [--all] [--limit <n>]`, `quota [<agent>...]`, `models [<agent>...]`, `clean [--days <n>] [--dry-run]`, `doctor`, `version` (`--version` / `-v`), and `help` (`--help` / `-h`).
+Also available: `list [--all] [--limit <n>]`, `quota [<agent>...]`, `models [<agent>...]`, `clean [--days <n>] [--dry-run]`, `doctor`, `version` (`--version` / `-v`), and `help` (`--help` / `-h`). Pass repeatable `--add-dir <dir>` on `start` to grant access to additional existing directories (such as a `git worktree` parent or sibling repo) without leaving `readonly`.
 
 - **Session continuity & title**: use `send <id>` to keep implementation and follow-up fixes in one session; use fresh sessions for independent tests and blind reviews; `stop` finished partners. Always pass a concise `--title "[Project] Topic"` on `start` (syncs to Codex/Claude sidebars on new sessions and Codex thread forks; resumed threads keep their existing native title).
 - **Dispatch feedback**: right after every `start` or `send` succeeds (before `wait`), briefly notify the user in the user's language with the title, agent, observed/requested model, effort, permission, and session id—e.g., `[Checkout] Concurrency review dispatched — codex / <model>, effort=high, write (codex-a1b2c3d4)`. For parallel starts, list all dispatched sessions together before waiting.

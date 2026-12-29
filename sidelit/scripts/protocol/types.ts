@@ -1,7 +1,7 @@
 // The contract between the host layer and every vendor CLI adapter.
 
 /** Single source of truth for the skill's protocol client version. */
-export const VERSION = '0.5.1'
+export const VERSION = '0.6.0'
 
 /** Maximum characters accepted for a single reply or thought buffer. */
 export const MAX_TEXT_CHARS = 200_000
@@ -10,7 +10,13 @@ export type Permission = 'readonly' | 'write'
 
 export type ErrorKind = 'auth' | 'quota' | 'provider' | 'session_lost' | 'protocol' | 'crashed' | 'config' | 'other'
 
-export type NoticeKind = 'permission_denied' | 'question_skipped' | 'provider_retry' | 'warning'
+export type NoticeKind =
+  | 'permission_denied'
+  | 'question_skipped'
+  | 'provider_retry'
+  | 'warning'
+  | 'compacted'
+  | 'subagent'
 
 export interface Agent {
   /** Seconds without progress after which a running turn counts as stalled. */
@@ -21,6 +27,8 @@ export interface Agent {
 
 export interface OpenOptions {
   cwd: string
+  /** Extra existing directories the agent may access alongside cwd (e.g. git worktrees, sibling repos). */
+  addDirs?: string[]
   permission: Permission
   resumeId?: string
   /** Optional human-readable title synced to the vendor's native thread list when supported. */
@@ -60,6 +68,12 @@ export interface Usage {
   costUsd?: number
 }
 
+/** Live context window occupancy reported by the CLI for a turn. */
+export interface ContextFill {
+  used: number
+  size: number
+}
+
 export interface Sink {
   ready(session: { nativeId: string; resumable: boolean }): void
   delivered(): void
@@ -67,6 +81,7 @@ export interface Sink {
   progress(progress: { thinking?: string; preview?: string }): void
   settings(settings: { model?: string; effort?: string; stallAfterSec?: number }): void
   usage(usage: Usage, threadTotal?: { inputTokens: number; outputTokens: number }): void
+  context(fill: ContextFill): void
   turnEnd(end: TurnEnd): void
   closed(error: AgentError): void
 }

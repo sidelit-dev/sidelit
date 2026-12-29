@@ -3,11 +3,18 @@ import fs from 'node:fs'
 import { AGENTS } from '../host/config.ts'
 import { fail } from './output.ts'
 
-export type Args = { name: string; values: Record<string, string>; flags: Set<string>; args: string[]; topic?: string }
+export type Args = {
+  name: string
+  values: Record<string, string>
+  multi?: Record<string, string[]>
+  flags: Set<string>
+  args: string[]
+  topic?: string
+}
 
 export const PROMPT = '--prompt <text>, --prompt-file <path> or --prompt - (stdin)'
 export const USAGE: Record<string, string> = {
-  start: `start --agent <${AGENTS.join('|')}> [--permission write|readonly] [--model <m>] [--effort <e>] [--cwd <dir>] [--title <t>] [--resume <nativeId>] <prompt>`,
+  start: `start --agent <${AGENTS.join('|')}> [--permission write|readonly] [--model <m>] [--effort <e>] [--cwd <dir>] [--add-dir <dir>]... [--title <t>] [--resume <nativeId>] <prompt>`,
   send: 'send <id> [--model <m>] [--effort <e>] <prompt>',
   wait: 'wait [<id>...] [--any] [--timeout <seconds>]',
   read: 'read <id> [--full] [--events [--since <seq>]]',
@@ -22,7 +29,7 @@ export const USAGE: Record<string, string> = {
 }
 const ANY = Number.POSITIVE_INFINITY
 const SPEC: Record<string, [options: string, min: number, max: number]> = {
-  start: ['agent= model= effort= permission= cwd= title= resume= prompt= prompt-file=', 0, 0],
+  start: ['agent= model= effort= permission= cwd= add-dir+ title= resume= prompt= prompt-file=', 0, 0],
   send: ['model= effort= prompt= prompt-file=', 1, 1],
   wait: ['timeout= any', 0, ANY],
   read: ['since= full events', 1, 1],
@@ -54,6 +61,7 @@ export function parse(argv: string[]): Args {
   const [list, min, max] = spec ?? fail('usage', rawName ? `There is no command "${rawName}".` : 'Name a command.')
   const options = list.split(' ')
   const values: Record<string, string> = {}
+  const multi: Record<string, string[]> = {}
   const args: string[] = []
   let wantHelp = false
   for (let i = 0; i < rest.length; i++) {
@@ -63,10 +71,14 @@ export function parse(argv: string[]): Args {
     if (token === '-h' || token === '--help') {
       if (name !== 'help') wantHelp = true
     } else if (!token.startsWith('--')) args.push(token)
-    else if (key && options.includes(`${key}=`)) {
+    else if (key && (options.includes(`${key}=`) || options.includes(`${key}+`))) {
       const value = eq === -1 ? rest[++i] : token.slice(eq + 1)
       if (!value || (eq === -1 && value.startsWith('--'))) fail('usage', `--${key} needs a value.`)
-      values[key] = value
+      if (options.includes(`${key}+`)) {
+        const list = multi[key] ?? []
+        list.push(value)
+        multi[key] = list
+      } else values[key] = value
     } else if (key === 'json' || (key && options.includes(key))) {
       if (eq !== -1) fail('usage', `--${key} takes no value.`)
       flags.add(key)
@@ -75,7 +87,7 @@ export function parse(argv: string[]): Args {
   if (wantHelp) return { name: 'help', values: {}, flags, args: [], topic: name }
   const wrong = args.length < min ? 'Missing' : args.length > max ? 'Unexpected' : ''
   if (wrong) fail('usage', `${wrong} arguments. Usage: sidelit.mjs ${USAGE[name]}`)
-  return { name, values, flags, args }
+  return { name, values, ...(Object.keys(multi).length && { multi }), flags, args }
 }
 
 export function readPrompt({ values }: Args): string {

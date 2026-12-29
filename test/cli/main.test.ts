@@ -2605,6 +2605,66 @@ test(
   },
 )
 
+test(
+  'start validates repeatable --add-dir, deduplicates and persists addDirs across relaunches, and projects them in JSON',
+  opts,
+  async (t) => {
+    const { run, dir, project, bin } = rig(t, [{ reply: 'First.' }, { reply: 'Second.' }])
+    const extraA = join(dir, 'extra-a')
+    const extraB = join(dir, 'extra-b')
+    const regularFile = join(dir, 'not-a-dir.txt')
+    mkdirSync(extraA)
+    mkdirSync(extraB)
+    writeFileSync(regularFile, 'plain file\n')
+
+    for (const bad of [join(dir, 'does-not-exist'), regularFile]) {
+      failed(await run(['start', '--agent', 'codex', '--cwd', project, '--add-dir', bad, '--prompt', 'Hi.']), 'usage')
+    }
+
+    const started = oneJsonLine(
+      await run([
+        'start',
+        '--agent',
+        'codex',
+        '--cwd',
+        project,
+        '--add-dir',
+        extraA,
+        '--add-dir',
+        extraB,
+        '--add-dir',
+        extraA,
+        '--prompt',
+        'Inspect sibling repos.',
+        '--json',
+      ]),
+      0,
+    )
+    const id = String(started.result.id)
+    assert.deepEqual(started.result.addDirs, [extraA, extraB])
+    assert.deepEqual(readMeta(id)?.addDirs, [extraA, extraB])
+
+    ok(await run(['wait', id]))
+    const readJson = oneJsonLine(await run(['read', id, '--json']), 0)
+    const readSessions = readJson.result.sessions as Array<{ addDirs?: string[] }>
+    assert.deepEqual(readSessions[0]?.addDirs, [extraA, extraB])
+
+    // Stopping and sending relaunches the worker and must preserve persisted addDirs on thread/resume.
+    ok(await run(['stop', id]))
+    ok(await run(['send', id, '--prompt', 'Follow up.']))
+    ok(await run(['wait', id]))
+
+    const frames = readFileSync(join(bin, 'log.jsonl'), 'utf8')
+      .split('\n')
+      .filter(Boolean)
+      .map((line) => JSON.parse(line) as { method?: string; params?: { config?: Record<string, unknown> } })
+    const startFrame = frames.find((f) => f.method === 'thread/start')
+    const resumeFrame = frames.find((f) => f.method === 'thread/resume')
+    assert.deepEqual(startFrame?.params?.config?.['sandbox_workspace_write.writable_roots'], [extraA, extraB])
+    assert.deepEqual(resumeFrame?.params?.config?.['sandbox_workspace_write.writable_roots'], [extraA, extraB])
+  },
+)
+
 // ── Helpers ─────────────────────────────────────────────────────────────────
 
 interface Run {

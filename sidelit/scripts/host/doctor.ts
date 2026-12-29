@@ -45,6 +45,7 @@ async function signIn(
       progress: quiet,
       settings: quiet,
       usage: quiet,
+      context: quiet,
       turnEnd: quiet,
     }
     const client = { name: 'sidelit_doctor', version: VERSION }

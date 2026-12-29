@@ -70,10 +70,16 @@ function message(text: string): ErrorKind | 'retry' | { kind: ErrorKind; detail:
 
 const dialect = (checkSignIn: boolean): Dialect => ({
   usageEndsStep: true,
-  launch(permission, warn, cwd) {
-    const workspaceConfig = cwd
-      ? existsSync(join(cwd, '.agents', 'hooks.json')) || existsSync(join(cwd, '.agents', 'mcp_config.json'))
-      : false
+  contextSize(size, model) {
+    if (!process.env.AGY_CLI_AUTO_COMPACT_OVERRIDE && model && /^gemini-4-neon(?:-|$)/i.test(model) && size > 512_000)
+      return 512_000
+    return size
+  },
+  launch(permission, warn, cwd, addDirs) {
+    const roots = [cwd, ...(addDirs ?? [])].filter((d): d is string => Boolean(d))
+    const workspaceConfig = roots.some(
+      (dir) => existsSync(join(dir, '.agents', 'hooks.json')) || existsSync(join(dir, '.agents', 'mcp_config.json')),
+    )
     if (!checkSignIn && permission === 'readonly') {
       const settings = hostFile('antigravity-cli', 'settings.json')
       const tp = string(settings.toolPermission)?.trim()
@@ -108,7 +114,11 @@ const dialect = (checkSignIn: boolean): Dialect => ({
     }
     const env: Record<string, string | null> = { AGY_CLI_DISABLE_AUTO_UPDATE: 'true' }
     for (const key of Object.keys(process.env)) if (/^AGY_ACP_/i.test(key)) env[key] = null
-    return { args: permission === 'write' ? ['acp', '--dangerously-skip-permissions'] : ['acp'], env }
+    const extraDirs = addDirs?.length ? addDirs.flatMap((dir) => ['--add-dir', dir]) : []
+    return {
+      args: permission === 'write' ? ['acp', '--dangerously-skip-permissions', ...extraDirs] : ['acp', ...extraDirs],
+      env,
+    }
   },
   session(result, permission, warn) {
     const { version } = fields(result.agentInfo)

@@ -1,11 +1,12 @@
 // Drives Claude Code through its stream-json protocol and translates its turns into ordered session facts.
 import { randomUUID } from 'node:crypto'
 import { type Frames, openFrames, ProtocolError } from '../frames.ts'
-import { count, type Fields, fields, list, num, object, str } from '../json.ts'
+import { count, type Fields, fields, list, nonNegInt, num, object, str } from '../json.ts'
 import { type Cli, type Command, startCli } from '../spawn.ts'
 import {
   type Agent,
   AgentError,
+  type ContextFill,
   type ErrorKind,
   MAX_TEXT_CHARS,
   type OpenOptions,
@@ -33,6 +34,8 @@ type Turn = {
   lifecycleError?: string
   signIn?: 'auth' | 'denied'
   usage?: Usage
+  contextTokens?: number
+  context?: ContextFill
 }
 
 const failed = (kind: ErrorKind, detail: string, hint?: string): TurnEnd =>
@@ -76,7 +79,7 @@ const TOO_OLD = 'This Claude Code is too old for this client. Update Claude Code
 const TIMED_OUT = 'Timed out waiting for Claude Code to start.'
 const NOBODY = 'Nobody can approve this in this session. Continue without it.'
 
-function launchArgs({ permission, resumeId, webSearch }: OpenOptions, nativeId: string, enterprise: boolean) {
+function launchArgs({ permission, resumeId, webSearch, addDirs }: OpenOptions, nativeId: string, enterprise: boolean) {
   const write = permission === 'write'
   const disallowed = [
     write && ATTENDED_TOOLS,
@@ -90,6 +93,7 @@ function launchArgs({ permission, resumeId, webSearch }: OpenOptions, nativeId: 
     ...['--permission-mode', write ? 'auto' : 'default'],
     // Keep project .claude/settings.json hooks from running in readonly sessions.
     ...(!write ? ['--tools', READONLY_TOOLS, '--setting-sources', 'user'] : []),
+    ...(addDirs?.length ? addDirs.flatMap((dir) => ['--add-dir', dir]) : []),
     ...(enterprise ? [] : ['--strict-mcp-config']),
     ...(disallowed.length ? ['--disallowedTools', disallowed.join(',')] : []),
     ...(resumeId ? ['--resume', resumeId] : ['--session-id', nativeId]),
@@ -450,7 +454,20 @@ function open(command: Command, options: OpenOptions, sink: Sink): Session {
       seenFrameUuids.add(fUuid)
     }
     turn.worked = true
-    const content = list(fields(frame.message).content).map(fields)
+    const msg = fields(frame.message)
+    const msgUsage = fields(msg.usage)
+    if (
+      nonNegInt(msgUsage.input_tokens) ||
+      nonNegInt(msgUsage.cache_read_input_tokens) ||
+      nonNegInt(msgUsage.cache_creation_input_tokens)
+    ) {
+      turn.contextTokens =
+        count(msgUsage.input_tokens) +
+        count(msgUsage.cache_read_input_tokens) +
+        count(msgUsage.cache_creation_input_tokens) +
+        count(msgUsage.output_tokens)
+    }
+    const content = list(msg.content).map(fields)
     if (frame.error) {
       draft = ''
       turn.failure = {
@@ -524,18 +541,29 @@ function open(command: Command, options: OpenOptions, sink: Sink): Session {
     }
     turn.stepReplied = false
     turn.stepDelta = false
-    if (!object(frame.usage)) return
-    const used = frame.usage
-    const cached = count(used.cache_read_input_tokens)
-    const written = count(used.cache_creation_input_tokens)
-    turn.usage = tokens({
-      input: count(turn.usage?.inputTokens) + count(used.input_tokens) + cached + written,
-      cached: count(turn.usage?.cachedInputTokens) + cached,
-      written: count(turn.usage?.cacheWriteInputTokens) + written,
-      written1h:
-        count(turn.usage?.cacheWrite1hInputTokens) + count(fields(used.cache_creation).ephemeral_1h_input_tokens),
-      output: count(turn.usage?.outputTokens) + count(used.output_tokens),
-    })
+    if (object(frame.usage)) {
+      const used = frame.usage
+      const cached = count(used.cache_read_input_tokens)
+      const written = count(used.cache_creation_input_tokens)
+      const stepTotal = count(used.input_tokens) + cached + written + count(used.output_tokens)
+      if (turn.contextTokens === undefined && stepTotal > 0) turn.contextTokens = stepTotal
+      turn.usage = tokens({
+        input: count(turn.usage?.inputTokens) + count(used.input_tokens) + cached + written,
+        cached: count(turn.usage?.cachedInputTokens) + cached,
+        written: count(turn.usage?.cacheWriteInputTokens) + written,
+        written1h:
+          count(turn.usage?.cacheWrite1hInputTokens) + count(fields(used.cache_creation).ephemeral_1h_input_tokens),
+        output: count(turn.usage?.outputTokens) + count(used.output_tokens),
+      })
+    }
+    if (object(frame.modelUsage) && turn.contextTokens !== undefined) {
+      const entries = Object.entries(frame.modelUsage)
+      const picked =
+        (model ? entries.find(([key]) => key === model)?.[1] : undefined) ??
+        entries.find(([, v]) => nonNegInt(fields(v).contextWindow) && (fields(v).contextWindow as number) > 0)?.[1]
+      const size = fields(picked).contextWindow
+      if (nonNegInt(size) && size > 0) turn.context = { used: turn.contextTokens, size }
+    }
   }
 
   /** What the turn added to the totals, or its own main loop alone when there is nothing to compare them with. */
@@ -648,6 +676,24 @@ function open(command: Command, options: OpenOptions, sink: Sink): Session {
       const gap = lost.includes('transcript') ? ' Resuming this session may miss part of the conversation.' : ''
       const text = `Claude could not save ${lost.join(' and ') || 'session files'} (${str(frame.error_code)}).${gap}`
       sink.event({ type: 'notice', kind: 'warning', text })
+    } else if (subtype === 'compact_boundary') {
+      sink.event({ type: 'notice', kind: 'compacted', text: 'Claude compacted the conversation context.' })
+    } else if (subtype === 'task_started') {
+      if (frame.ambient === true) return
+      const desc = str(frame.description) || str(frame.task_type) || 'background task'
+      sink.event({ type: 'notice', kind: 'subagent', text: `Subagent started: ${desc}` })
+    } else if (subtype === 'task_notification') {
+      if (frame.ambient === true) return
+      const status = str(frame.status) || 'finished'
+      const summary = str(frame.summary) || str(frame.description)
+      sink.event({
+        type: 'notice',
+        kind: 'subagent',
+        text: summary ? `Subagent ${status}: ${summary}` : `Subagent ${status}.`,
+      })
+    } else if (subtype === 'task_progress') {
+      if (frame.ambient === true) return
+      sink.progress({})
     }
   }
 
@@ -658,6 +704,7 @@ function open(command: Command, options: OpenOptions, sink: Sink): Session {
     thinking = ''
     const usage = spent(ended)
     if (usage) sink.usage(usage)
+    if (ended.context) sink.context(ended.context)
     if (stopping) return wound?.()
     const notice = ended.replied ? uncheckedNotice(ended) : undefined
     let end: TurnEnd = notice ? { reason: 'done' } : outcome(ended)

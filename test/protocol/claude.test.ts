@@ -2220,6 +2220,93 @@ test(
   },
 )
 
+test(
+  'C1/O1/O3: Claude passes repeatable --add-dir, reports context fill and compact_boundary, and emits non-ambient subagent notices',
+  opts,
+  async (t) => {
+    const dirA = '/workspace/extra-a'
+    const dirB = '/workspace/extra-b'
+    const ambientStarted = frame({
+      type: 'system',
+      subtype: 'task_started',
+      ambient: true,
+      description: 'Ambient indexing',
+    })
+    const ambientProgress = frame({ type: 'system', subtype: 'task_progress', ambient: true })
+    const ambientDone = frame({
+      type: 'system',
+      subtype: 'task_notification',
+      ambient: true,
+      status: 'completed',
+      summary: 'Ambient finished',
+    })
+    const realStarted = frame({
+      type: 'system',
+      subtype: 'task_started',
+      description: 'Audit auth module',
+    })
+    const realProgress = frame({ type: 'system', subtype: 'task_progress' })
+    const realDone = frame({
+      type: 'system',
+      subtype: 'task_notification',
+      status: 'completed',
+      summary: 'Found 1 bug',
+    })
+    const compacted = frame({ type: 'system', subtype: 'compact_boundary' })
+    const assistantWithUsage = frame({
+      type: 'assistant',
+      message: {
+        role: 'assistant',
+        content: [{ type: 'text', text: 'Done.' }],
+        usage: spent(12_000, 30_000, 3_000, 500),
+      },
+    })
+    const doneResult = result({
+      modelUsage: {
+        'claude-opus-5-6': { ...tally(12_000, 30_000, 3_000, 500, 0.25), contextWindow: 200_000 },
+      },
+    })
+
+    const rig = await ended(
+      t,
+      [
+        prompt(
+          turn(
+            [
+              ambientStarted,
+              ambientProgress,
+              ambientDone,
+              realStarted,
+              realProgress,
+              realDone,
+              compacted,
+              assistantWithUsage,
+            ],
+            doneResult,
+          ),
+        ),
+      ],
+      { addDirs: [dirA, dirB] },
+    )
+
+    const args = rig.launch()?.args ?? []
+    const added: string[] = []
+    for (let i = 0; i < args.length; i++) if (args[i] === '--add-dir' && args[i + 1]) added.push(args[i + 1] as string)
+    assert.deepEqual(added, [dirA, dirB])
+
+    assert.deepEqual(rig.sink.of('context'), [{ used: 45_500, size: 200_000 }])
+    const notices = rig.sink
+      .of('event')
+      .filter((ev) => ev.type === 'notice')
+      .map((ev) => ({ kind: ev.kind, text: ev.text }))
+    assert.deepEqual(notices, [
+      { kind: 'subagent', text: 'Subagent started: Audit auth module' },
+      { kind: 'subagent', text: 'Subagent completed: Found 1 bug' },
+      { kind: 'compacted', text: 'Claude compacted the conversation context.' },
+    ])
+  },
+)
+
 // ── The script ──────────────────────────────────────────────────────────────
 
 interface Setup extends Partial<OpenOptions> {

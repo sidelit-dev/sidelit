@@ -9,6 +9,7 @@ export interface SessionView {
   ownerKey: string | null
   coordinator: string | null
   cwd: string
+  addDirs?: string[]
   model: string | null
   effort: string | null
   requestedModel: string | null
@@ -42,6 +43,7 @@ export function viewOf(meta: Meta, live: Live | null, alive: boolean, now: numbe
     ownerKey: ownerDigest(meta.owner),
     coordinator: meta.coordinator ?? null,
     cwd: meta.cwd,
+    ...(meta.addDirs?.length && { addDirs: meta.addDirs }),
     model: meta.lastTurn?.model ?? meta.observed?.model ?? meta.model,
     effort: meta.lastTurn?.effort ?? meta.observed?.effort ?? meta.effort,
     requestedModel: meta.model,

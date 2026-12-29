@@ -2173,6 +2173,34 @@ test('turnEnd with unsent: true and dirty: true propagates dirty: true on SendRe
 })
 
 test(
+  'context fill persists on lastTurn and turn_end, rejects invalid fills, and addDirs flows to agent.open',
+  options,
+  async (t) => {
+    const extraDirs = ['/workspace/extra-1', '/workspace/extra-2']
+    const run = await folder(t, { addDirs: extraDirs }).ready()
+    assert.deepEqual(run.fake.options?.addDirs, extraDirs)
+
+    await openTurn(run)
+    run.sink.context({ used: -1, size: 100_000 })
+    run.sink.context({ used: 1000, size: 0 })
+    assert.equal(meta().lastTurn?.context, undefined)
+
+    const context = { used: 42_000, size: 200_000 }
+    run.sink.context(context)
+    run.sink.event({ type: 'text', text: 'Done.' })
+    run.sink.turnEnd({ reason: 'done' })
+
+    assert.deepEqual(meta().lastTurn?.context, context)
+    assert.deepEqual(events('turn_end')[0]?.context, context)
+
+    await openTurn(run)
+    run.sink.event({ type: 'text', text: 'Next turn.' })
+    run.sink.turnEnd({ reason: 'done' })
+    assert.equal(meta().lastTurn?.context, undefined)
+  },
+)
+
+test(
   'truncating a reply with a surrogate pair straddling the MAX_TEXT_CHARS boundary produces well-formed UTF-16',
   options,
   async (t) => {

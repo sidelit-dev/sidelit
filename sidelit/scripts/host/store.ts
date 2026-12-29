@@ -3,7 +3,7 @@ import { randomBytes } from 'node:crypto'
 import fs from 'node:fs'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
-import type { Permission, Usage } from '../protocol/index.ts'
+import type { ContextFill, Permission, Usage } from '../protocol/index.ts'
 
 export type Status = 'starting' | 'running' | 'idle'
 export type Outcome = 'done' | 'stopped' | 'interrupted' | 'error'
@@ -29,6 +29,7 @@ export interface LastTurn {
   effort?: string
   tools: number
   usage?: Usage
+  context?: ContextFill
 }
 
 export interface Meta {
@@ -36,6 +37,7 @@ export interface Meta {
   id: string
   agent: string
   cwd: string
+  addDirs?: string[]
   title: string | null
   owner: string | null
   coordinator?: string | null
@@ -137,6 +139,12 @@ export function validUsage(raw: unknown): raw is Usage {
   )
 }
 
+export function validContext(raw: unknown): raw is ContextFill {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return false
+  const c = raw as Record<string, unknown>
+  return isInt(c.used, 0) && isPosInt(c.size)
+}
+
 function validLastTurn(raw: unknown): boolean {
   if (raw === null) return true
   if (typeof raw !== 'object' || Array.isArray(raw)) return false
@@ -149,7 +157,8 @@ function validLastTurn(raw: unknown): boolean {
     (l.outcome === undefined || ['done', 'stopped', 'interrupted', 'error'].includes(l.outcome as string)) &&
     [l.endedAt, l.kind, l.detail, l.hint, l.model, l.effort].every((v) => v === undefined || str(v)) &&
     (l.endedAt === undefined || Number.isFinite(Date.parse(l.endedAt as string))) &&
-    (l.usage === undefined || validUsage(l.usage))
+    (l.usage === undefined || validUsage(l.usage)) &&
+    (l.context === undefined || validContext(l.context))
   )
 }
 
@@ -157,6 +166,7 @@ function validMeta(raw: unknown, id: string): raw is Meta {
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return false
   const m = raw as Record<string, unknown>
   if (m.v !== 4 || m.id !== id || ![m.agent, m.cwd, m.createdAt, m.updatedAt].every(str)) return false
+  if (m.addDirs !== undefined && (!Array.isArray(m.addDirs) || !m.addDirs.every(str))) return false
   if (!(m.agent as string).trim() || !Number.isFinite(Date.parse(m.createdAt as string))) return false
   if (!Number.isFinite(Date.parse(m.updatedAt as string)) || !isInt(m.turn, 0)) return false
   if (!validLastTurn(m.lastTurn)) return false

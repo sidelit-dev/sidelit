@@ -120,6 +120,18 @@ async function start(
   const cwd = path.resolve(v.cwd ?? '.')
   if (!fs.statSync(cwd, { throwIfNoEntry: false })?.isDirectory())
     output.fail('usage', `--cwd ${cwd} is not an existing directory.`)
+  const addDirs: string[] = []
+  const seenDirs = new Set<string>()
+  for (const rawDir of a.multi?.['add-dir'] ?? []) {
+    if (!rawDir.trim()) output.fail('usage', '--add-dir needs a directory path.')
+    const dir = path.resolve(rawDir)
+    if (!fs.statSync(dir, { throwIfNoEntry: false })?.isDirectory())
+      output.fail('usage', `--add-dir ${dir} is not an existing directory.`)
+    if (!seenDirs.has(dir)) {
+      seenDirs.add(dir)
+      addDirs.push(dir)
+    }
+  }
   const cfg = loadConfig()
   const { model, effort } = resolveSelection(agent, v.model, v.effort, cfg)
   const permission = resolvePermission(v.permission, cfg)
@@ -130,6 +142,7 @@ async function start(
     id,
     agent,
     cwd,
+    ...(addDirs.length && { addDirs }),
     title: v.title ?? null,
     owner,
     ...(hostCoordinator && { coordinator: hostCoordinator }),
@@ -165,7 +178,7 @@ async function start(
   const { ready, reply } = launched
   await ensureSent(reply, ready, id)
   const fields = { ...viewOf(load(id), null, true, Date.now()), keepRunning: reaps }
-  const picked = output.pick(fields, 'id agent model effort permission cwd title nativeId status keepRunning')
+  const picked = output.pick(fields, 'id agent model effort permission cwd addDirs title nativeId status keepRunning')
   return output.single(picked, afterSend(reaps, fields), reaps ? ready.workerPid : null)
 }
 

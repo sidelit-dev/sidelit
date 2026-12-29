@@ -386,6 +386,7 @@ test(
             progress: (progress) => sink.progress(progress),
             settings: (settings) => sink.settings(settings),
             usage: (usage, total) => sink.usage(usage, total),
+            context: (fill) => sink.context(fill),
             turnEnd(end) {
               turnEndCount += 1
               sink.turnEnd(end)
@@ -1450,6 +1451,84 @@ test('a line of more than 128 MiB is a protocol failure, not a crash', opts, asy
   await sink.until('closed')
   assert.deepEqual(sink.trace, ['ready', 'closed protocol'])
 })
+
+test(
+  'C1/O1/O3: Codex merges addDirs into writable_roots, reports context fill and compaction, and emits subagent notices without raw IDs',
+  opts,
+  async (t) => {
+    const existingRoot = '/workspace/existing'
+    const extraDir = '/workspace/sibling'
+    const tokenUsage = note('thread/tokenUsage/updated', {
+      turnId: 'turn-1',
+      tokenUsage: {
+        modelContextWindow: 258_400,
+        last: {
+          inputTokens: 40_000,
+          cachedInputTokens: 20_000,
+          outputTokens: 1_200,
+          reasoningOutputTokens: 200,
+          totalTokens: 41_200,
+        },
+        total: {
+          inputTokens: 40_000,
+          cachedInputTokens: 20_000,
+          outputTokens: 1_200,
+          reasoningOutputTokens: 200,
+          totalTokens: 41_200,
+        },
+      },
+    })
+    const rig = await ended(
+      t,
+      [
+        turn([
+          item('started', {
+            type: 'collabAgentToolCall',
+            id: 'collab-1',
+            tool: 'spawn_agent',
+            model: 'gpt-6.3-astra',
+            agentThreadId: 'secret-sub-uuid-1234',
+          }),
+          item('completed', {
+            type: 'collabAgentToolCall',
+            id: 'collab-1',
+            tool: 'spawn_agent',
+            status: 'completed',
+          }),
+          note('subAgentActivity', { kind: 'searching', status: 'running' }),
+          note('thread/compacted', {}),
+          tokenUsage,
+          says('Reviewed.'),
+          completed(),
+        ]),
+      ],
+      {
+        permission: 'write',
+        addDirs: [extraDir, existingRoot],
+        config: reply({
+          config: { sandbox_workspace_write: { writable_roots: [existingRoot] } },
+          origins: {},
+        }),
+      },
+    )
+
+    const startParams = rig.frames('thread/start')[0]?.params as { config?: Record<string, unknown> } | undefined
+    assert.deepEqual(startParams?.config?.['sandbox_workspace_write.writable_roots'], [existingRoot, extraDir])
+    assert.deepEqual(rig.sink.of('context'), [{ used: 41_200, size: 258_400 }])
+
+    const notices = rig.sink
+      .of('event')
+      .filter((ev) => ev.type === 'notice')
+      .map((ev) => ({ kind: ev.kind, text: ev.text }))
+    assert.deepEqual(notices, [
+      { kind: 'subagent', text: 'Subagent spawn_agent (gpt-6.3-astra) started.' },
+      { kind: 'subagent', text: 'Subagent spawn_agent completed.' },
+      { kind: 'subagent', text: 'Subagent searching running.' },
+      { kind: 'compacted', text: 'Codex compacted the conversation context.' },
+    ])
+    assert.equal(JSON.stringify(notices).includes('secret-sub-uuid-1234'), false)
+  },
+)
 
 // ── The script ──────────────────────────────────────────────────────────────
 

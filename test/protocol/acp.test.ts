@@ -1011,6 +1011,86 @@ test('a program that exits has crashed; one that writes an endless line broke th
   for (const { sink } of [crashed, endless]) assert.equal(sink.of('turnEnd').length, 0)
 })
 
+test(
+  'C1/O1: ACP sends additionalDirectories only when advertised, emits usage_update context fill, and agy caps gemini-4-neon at 512K',
+  opts,
+  async (t) => {
+    const extraDir = '/workspace/sibling'
+    const advertised = await opened(
+      t,
+      { addDirs: [extraDir], capabilities: { sessionCapabilities: { additionalDirectories: {} } } },
+      [
+        prompt([
+          update({ sessionUpdate: 'usage_update', used: 120_000, size: 1_000_000 }),
+          update({ sessionUpdate: 'usage_update', used: -5, size: 0 }),
+          text('Done.'),
+          end(),
+        ]),
+      ],
+    )
+    advertised.session.prompt('Check sibling.')
+    await advertised.sink.until('end', 1)
+    assert.deepEqual(advertised.frames('session/new')[0]?.params?.additionalDirectories, [extraDir])
+    assert.deepEqual(advertised.sink.of('context'), [{ used: 120_000, size: 1_000_000 }])
+
+    const unadvertised = await opened(t, { addDirs: [extraDir], capabilities: {} })
+    assert.equal(unadvertised.frames('session/new')[0]?.params?.additionalDirectories, undefined)
+
+    // Agy adjusts gemini-4-neon effective compaction ceiling to 512_000 unless AGY_CLI_AUTO_COMPACT_OVERRIDE is set.
+    const savedOverride = process.env.AGY_CLI_AUTO_COMPACT_OVERRIDE
+    delete process.env.AGY_CLI_AUTO_COMPACT_OVERRIDE
+    t.after(() => {
+      if (savedOverride === undefined) delete process.env.AGY_CLI_AUTO_COMPACT_OVERRIDE
+      else process.env.AGY_CLI_AUTO_COMPACT_OVERRIDE = savedOverride
+    })
+    const { agy } = await import('../../sidelit/scripts/protocol/adapters/agy.ts')
+    const agyScript = {
+      jsonrpc: true,
+      env: ['AGY_CLI_DISABLE_AUTO_UPDATE'],
+      rules: [
+        on('initialize', [
+          reply({
+            protocolVersion: 1,
+            agentInfo: { name: 'antigravity-acp', version: '1.6.1' },
+            agentCapabilities: { sessionCapabilities: { additionalDirectories: {}, close: {} } },
+          }),
+        ]),
+        on('session/new', [
+          reply({
+            sessionId: SESSION,
+            configOptions: [
+              {
+                id: 'model',
+                category: 'model',
+                type: 'select',
+                currentValue: 'gemini-4-neon-high',
+                options: [{ value: 'gemini-4-neon-high', name: 'Neon High' }],
+              },
+              {
+                id: 'mode',
+                category: 'mode',
+                type: 'select',
+                currentValue: 'default',
+                options: [{ value: 'default', name: 'default' }],
+              },
+            ],
+          }),
+        ]),
+        on('session/close', [reply({})]),
+        prompt([update({ sessionUpdate: 'usage_update', used: 210_000, size: 1_000_000 }), text('Neon reply.'), end()]),
+      ],
+    }
+    const agyRig = open(t, agy.create, agyScript, { addDirs: [extraDir], permission: 'write' })
+    await agyRig.sink.until('ready')
+    agyRig.session.prompt('Inspect.')
+    await agyRig.sink.until('end', 1)
+    assert.deepEqual(agyRig.sink.of('context'), [{ used: 210_000, size: 512_000 }])
+    const agyArgs = agyRig.launch()?.args ?? []
+    assert.equal(agyArgs[agyArgs.indexOf('--add-dir') + 1], extraDir)
+    assert.deepEqual(agyRig.frames('session/new')[0]?.params?.additionalDirectories, [extraDir])
+  },
+)
+
 // ── The script ──────────────────────────────────────────────────────────────
 
 interface Setup extends Partial<OpenOptions> {

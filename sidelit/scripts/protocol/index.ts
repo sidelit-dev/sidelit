@@ -25,6 +25,7 @@ export type {
   Agent,
   AgentEvent,
   Closed,
+  ContextFill,
   ErrorKind,
   FastAuthResult,
   ModelInfo,

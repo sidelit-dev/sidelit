@@ -76,6 +76,9 @@ class LoggingSink implements Sink {
   usage(turn: Usage): void {
     this.#record('usage', [turn], `usage in/cached/out ${tokens(turn)}`)
   }
+  context(fill: { used: number; size: number }): void {
+    this.#record('context', [fill], `context ${fill.used}/${fill.size}`)
+  }
   closed(error: AgentError): void {
     this.#record('closed', [error], `closed ${error.kind} ${cut(error.message)}`)
   }

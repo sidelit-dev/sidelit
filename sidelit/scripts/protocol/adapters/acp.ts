@@ -8,6 +8,7 @@ import {
   type Agent,
   AgentError,
   type Closed,
+  type ContextFill,
   type ErrorKind,
   MAX_TEXT_CHARS,
   type OpenOptions,
@@ -48,6 +49,7 @@ export interface Dialect {
     permission: Permission,
     warn: (text: string) => void,
     cwd?: string,
+    addDirs?: string[],
   ): { args: string[]; env: Record<string, string | null> }
   loginPrompt?(text: string): AgentError | undefined
   session?(
@@ -61,6 +63,7 @@ export interface Dialect {
     reportable(model: string): boolean
   }
   usageEndsStep?: boolean
+  contextSize?(size: number, model?: string): number
   message?(text: string): ErrorKind | 'retry' | { kind: ErrorKind; detail: string; offset: number } | undefined
   errorKind?(detail: string, error: RpcError): ErrorKind | undefined
   toolDetail?(input: ObjectValue): string | undefined
@@ -93,6 +96,7 @@ type Turn = {
   denied?: string
   spoke: boolean
   usage?: Usage
+  context?: ContextFill
 }
 
 function open(
@@ -102,7 +106,7 @@ function open(
   options: OpenOptions,
   sink: Sink,
 ): Session {
-  const { cwd, permission, resumeId } = options
+  const { cwd, addDirs, permission, resumeId } = options
   let peer: Peer
   let cli: Cli | undefined
   let temp: string | undefined
@@ -299,9 +303,16 @@ function open(
       return fail(new AgentError('session_lost', 'This agent cannot reopen the saved session.'))
     const method = resumeId ? (canResume ? 'session/resume' : 'session/load') : 'session/new'
     const meta = !resumeId && setup?.meta
+    const extraDirs = addDirs?.length && offers('additionalDirectories') ? addDirs : undefined
     call(
       method,
-      { cwd, mcpServers: [], ...(resumeId && { sessionId: resumeId }), ...(meta && { _meta: meta }) },
+      {
+        cwd,
+        mcpServers: [],
+        ...(extraDirs && { additionalDirectories: extraDirs }),
+        ...(resumeId && { sessionId: resumeId }),
+        ...(meta && { _meta: meta }),
+      },
       (res) => {
         sessionId = string(res.sessionId) ?? resumeId
         if (!sessionId || (resumeId && sessionId !== resumeId))
@@ -431,8 +442,14 @@ function open(
     } else {
       sink.progress(progress)
       if (kind === 'tool_call' || kind === 'tool_call_update') tool(u)
-      else if (kind === 'usage_update' && dialect.usageEndsStep) publish()
-      else if (kind === 'config_option_update') observeConfig(u)
+      else if (kind === 'usage_update') {
+        if (dialect.usageEndsStep) publish()
+        if (turn && nonNegInt(u.used) && nonNegInt(u.size) && u.size > 0) {
+          const activeModel = string(configOption('model')?.currentValue) ?? legacyModel
+          const size = dialect.contextSize ? dialect.contextSize(u.size, activeModel) : u.size
+          if (nonNegInt(size) && size > 0) turn.context = { used: u.used, size }
+        }
+      } else if (kind === 'config_option_update') observeConfig(u)
     }
   }
 
@@ -506,6 +523,7 @@ function open(
     turn = undefined
     failOpenTools()
     if (t.usage) sink.usage(t.usage)
+    if (t.context) sink.context(t.context)
     if (closing) return graceDone?.()
     sink.turnEnd(final)
     graceDone?.()
@@ -633,7 +651,7 @@ function open(
   const started = Promise.resolve()
     .then(async () => {
       if (closing) return
-      const launch = dialect.launch?.(permission, warn, cwd)
+      const launch = dialect.launch?.(permission, warn, cwd, addDirs)
       mkdirSync(options.scratchDir, { recursive: true })
       temp = mkdtempSync(join(options.scratchDir, 'tmp-'))
       cli = await startCli({

@@ -42,8 +42,8 @@ function reconcile(meta: store.Meta): void {
   if (last?.outcome !== undefined) {
     const logged = store.readEvents(id).some((e) => e.type === 'turn_end' && e.turn === last.n)
     if (!logged) {
-      const { outcome, kind, detail, hint, usage, model } = last
-      seq = append(meta, seq, 'turn_end', { outcome, kind, detail, hint, usage, model })
+      const { outcome, kind, detail, hint, usage, context, model } = last
+      seq = append(meta, seq, 'turn_end', { outcome, kind, detail, hint, usage, ...(context && { context }), model })
     }
   }
   if (meta.status === 'idle' || meta.workerPid === null) return
