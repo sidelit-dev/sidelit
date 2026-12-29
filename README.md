@@ -24,16 +24,15 @@ npx skills add sidelit-dev/sidelit
 
 # 3. Local clone copy (~/.claude/skills/sidelit and/or ~/.agents/skills/sidelit)
 node tools/install.mjs
+```
 
-# Or run the CLI standalone via npm without installing the skill
+Verify CLIs, sign-in state, and sandbox readiness in one command, then restart your coordinating agent:
+
+```sh
 npx sidelit doctor
 ```
 
-Verify CLIs, sign-in state, config, and sandbox readiness, then restart your coordinating agent:
-
-```sh
-node "<skill>/scripts/sidelit.mjs" doctor
-```
+No config files or slash commands required—just ask your coordinator in plain language (any language) to involve another CLI, e.g. *"Have Codex blind-review this diff"* or *"Run Claude and Codex in parallel on this PR"*.
 
 ## How It Works
 
