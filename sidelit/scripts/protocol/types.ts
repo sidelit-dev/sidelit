@@ -78,7 +78,7 @@ export interface Sink {
   ready(session: { nativeId: string; resumable: boolean }): void
   delivered(): void
   event(event: AgentEvent): void
-  progress(progress: { thinking?: string; preview?: string }): void
+  progress(progress: { thinking?: string; preview?: string; active?: true }): void
   settings(settings: { model?: string; effort?: string; stallAfterSec?: number }): void
   usage(usage: Usage, threadTotal?: { inputTokens: number; outputTokens: number }): void
   context(fill: ContextFill): void

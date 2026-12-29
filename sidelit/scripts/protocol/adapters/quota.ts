@@ -90,7 +90,9 @@ async function runOneShot(
   timeoutMs: number,
   maxBytes: number,
   env?: Record<string, string | null>,
-): Promise<{ timedOut: true } | { timedOut: false; code: number | null; stdout: string; stderr: string }> {
+): Promise<
+  { timedOut: true; stdout: string } | { timedOut: false; code: number | null; stdout: string; stderr: string }
+> {
   let cli: Cli | undefined
   let settledViaTimeout = false
   let timer: ReturnType<typeof setTimeout> | undefined
@@ -125,7 +127,7 @@ async function runOneShot(
       settledViaTimeout = result.timedOut
       proc.stdout.destroy()
       proc.stdin.destroy()
-      return { timedOut: true }
+      return { timedOut: true, stdout }
     }
     return { timedOut: false, code: result.code, stdout, stderr: proc.stderrTail() }
   } finally {
@@ -247,7 +249,16 @@ function parseCodexRateLimits(raw: unknown, accountPlan?: string, workspace?: st
         bucketId === 'codex' ||
         (hasRootBucket && entries.length === 1 && !str(snap.limitName) && !str(snap.normalModelSlug))
       const prefix = isDefault ? '' : str(snap.limitName) || str(snap.normalModelSlug) || bucketId
-      windows.push(...codexSnapshotWindows(snap, prefix, isDefault ? undefined : bucketId))
+      // When a partial default bucket omits primary or secondary, preserve the missing window from root rateLimits.
+      const effectiveSnap = isDefault
+        ? {
+            ...rl,
+            ...snap,
+            primary: object(snap.primary) ? snap.primary : rl.primary,
+            secondary: object(snap.secondary) ? snap.secondary : rl.secondary,
+          }
+        : snap
+      windows.push(...codexSnapshotWindows(effectiveSnap, prefix, isDefault ? undefined : bucketId))
       bucketPlan ??= str(snap.planType) || undefined
       bucketCredits ??= codexCredits(snap.credits)
       if (!object(individualRaw) && object(snap.individualLimit)) individualRaw = snap.individualLimit
@@ -706,8 +717,11 @@ async function agyCredits(command: Command): Promise<AgyCreditsResult> {
       MAX_AGY_BYTES,
       AGY_ENV,
     )
+    // Always inspect stdout first so an errored or timed-out model turn is still caught as a contract violation.
+    const parsed = parseAgyCredits(res.stdout)
+    if (!parsed.ok) return parsed
     if (res.timedOut || res.code !== 0) return { ok: true }
-    return parseAgyCredits(res.stdout)
+    return parsed
   } catch {
     return { ok: true }
   }

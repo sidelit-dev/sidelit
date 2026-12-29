@@ -2304,6 +2304,22 @@ test(
       { kind: 'subagent', text: 'Subagent completed: Found 1 bug' },
       { kind: 'compacted', text: 'Claude compacted the conversation context.' },
     ])
+    assert.equal(
+      rig.sink.of('progress').some((p) => p.active === true),
+      true,
+      'non-ambient task_progress must emit active: true progress',
+    )
+
+    // Ambient-only task_* frames must emit neither notices nor progress calls.
+    const ambientOnly = await ended(t, [prompt(turn([ambientStarted, ambientProgress, ambientDone, says('Clean.')]))])
+    assert.equal(
+      ambientOnly.sink.of('event').some((ev) => ev.type === 'notice'),
+      false,
+    )
+    assert.equal(
+      ambientOnly.sink.of('progress').some((p) => p.active === true),
+      false,
+    )
   },
 )
 

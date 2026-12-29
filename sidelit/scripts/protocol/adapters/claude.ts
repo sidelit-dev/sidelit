@@ -380,6 +380,12 @@ function open(command: Command, options: OpenOptions, sink: Sink): Session {
   function handle(frame: Fields) {
     if (silent) return
     const { type } = frame
+    if (
+      type === 'system' &&
+      frame.ambient === true &&
+      (frame.subtype === 'task_started' || frame.subtype === 'task_progress' || frame.subtype === 'task_notification')
+    )
+      return
     if (type === 'stream_event' && !frame.parent_tool_use_id) return streamed(fields(frame.event))
     sink.progress({})
     if (type === 'control_response') {
@@ -693,7 +699,7 @@ function open(command: Command, options: OpenOptions, sink: Sink): Session {
       })
     } else if (subtype === 'task_progress') {
       if (frame.ambient === true) return
-      sink.progress({})
+      sink.progress({ active: true })
     }
   }
 

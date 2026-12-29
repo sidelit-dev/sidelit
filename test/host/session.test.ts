@@ -596,6 +596,15 @@ test('live.json tracks progress from preview, thinking, and running tools', { ti
   const repeated = await rewritten()
   assert.equal(repeated.lastProgressAt, thought.lastProgressAt, 'unchanged progress does not advance lastProgressAt')
 
+  await delay(20)
+  await until(() => Date.now() > Date.parse(repeated.lastProgressAt), 'clock to advance past repeated.lastProgressAt')
+  run.sink.progress({ active: true })
+  const activeTick = await rewritten()
+  assert.ok(
+    Date.parse(activeTick.lastProgressAt) > Date.parse(repeated.lastProgressAt),
+    'explicit active: true progress advances lastProgressAt to prevent false stalls',
+  )
+
   run.sink.progress({ preview: 'Draft, and more' })
   const redrafted = await rewritten()
   assert.ok(Date.parse(redrafted.lastProgressAt) > Date.parse(repeated.lastProgressAt))

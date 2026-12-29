@@ -86,7 +86,7 @@ Every command prints `name=value` lines plus a `next:` hint, or a single JSON li
 
 | Command | Usage | Purpose |
 | --- | --- | --- |
-| `start` | `start --agent <codex\|agy\|claude> [--permission write\|readonly] [--model <m>] [--effort <e>] [--cwd <dir>] [--title <t>] [--resume <nativeId>] <prompt>` | Start a sub-session (`<prompt>` is `--prompt <text>`, `--prompt-file <path>`, or `--prompt -`) |
+| `start` | `start --agent <codex\|agy\|claude> [--permission write\|readonly] [--model <m>] [--effort <e>] [--cwd <dir>] [--add-dir <dir>]... [--title <t>] [--resume <nativeId>] <prompt>` | Start a sub-session (`<prompt>` is `--prompt <text>`, `--prompt-file <path>`, or `--prompt -`) |
 | `send` | `send <id> [--model <m>] [--effort <e>] <prompt>` | Send the next turn once `idle` (relaunches worker and resumes if needed) |
 | `wait` | `wait [<id>...] [--any] [--timeout <seconds>]` | Wait until sessions are `idle` or newly `stalled` (default `50` s, max `3600` s) |
 | `read` | `read <id> [--full] [--events [--since <seq>]]` | Read status, notices, live `thinking`/`preview` while `running`, or the completed turn's reply (prints up to 32,000 chars inline and reports the absolute `reply-<n>.md` path; up to 200,000 chars stored per turn) |

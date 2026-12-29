@@ -2,7 +2,7 @@
 
 ## Supported Versions
 
-Only the latest `0.5.x` release on `main` receives security fixes.
+Only the latest `0.6.x` release on `main` receives security fixes.
 
 ## Reporting a Vulnerability
 

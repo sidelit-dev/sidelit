@@ -297,8 +297,9 @@ export function startSession(options: SessionOptions): SessionHandle {
       }
       touchLive()
     }),
-    progress: guard(({ thinking, preview: shown }) => {
+    progress: guard(({ thinking, preview: shown, active }) => {
       live.lastFrameAt = now()
+      if (active) live.lastProgressAt = now()
       if (shown !== undefined && shown !== preview) {
         preview = shown
         Object.assign(live, { lastProgressAt: now(), thinking: undefined })

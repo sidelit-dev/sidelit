@@ -329,7 +329,75 @@ test(
       const missingWinProbe = runBootstrap(fakeWinMissing, ['start', '--agent', 'codex'])
       assert.notEqual(missingWinProbe.status, 0, 'BOOTSTRAP must fail when Windows target directory does not exist')
       assert.equal(missingWinProbe.stdout.includes('ARG=/fake/sidelit.mjs'), false, missingWinProbe.stdout)
+
+      // Repeatable --add-dir (Windows path with spaces + --add-dir= + Linux path passthrough).
+      const addDirProbe = runBootstrap(fakeWinTarget, [
+        'start',
+        '--agent',
+        'codex',
+        '--add-dir',
+        fakeWinTarget,
+        `--add-dir=${fakeWinTarget}`,
+        '--add-dir',
+        '/home/dev/sibling',
+      ])
+      assert.equal(addDirProbe.status, 0, addDirProbe.stderr)
+      assert.deepEqual(lines(addDirProbe.stdout), [
+        'DIR=target',
+        'ARG=/fake/sidelit.mjs',
+        'ARG=start',
+        'ARG=--agent',
+        'ARG=codex',
+        'ARG=--add-dir',
+        `ARG=${targetPosix}`,
+        `ARG=--add-dir=${targetPosix}`,
+        'ARG=--add-dir',
+        'ARG=/home/dev/sibling',
+      ])
     }
+  },
+)
+
+test(
+  'forwards repeatable --add-dir and --add-dir= with Windows spaces and Linux passthrough, and rejects missing values',
+  windows,
+  async () => {
+    const winWithSpaces = 'D:\\Work Spaces\\Sibling Repo'
+    resetFakeWsl({ stdout: 'next: none\n' })
+    const res = await runWsl([
+      'Ubuntu-24.04',
+      'start',
+      '--agent',
+      'codex',
+      '--add-dir',
+      winWithSpaces,
+      '--add-dir=/home/dev/linux-repo',
+      '--add-dir',
+      '.',
+      '--prompt',
+      'Inspect.',
+    ])
+    assert.equal(res.code, 0, res.stderr)
+    const cap = readCapture() ?? assert.fail('fake wsl was not invoked')
+    assert.deepEqual(cap.args.slice(9), [
+      'start',
+      '--agent',
+      'codex',
+      '--add-dir',
+      winWithSpaces,
+      '--add-dir',
+      '/home/dev/linux-repo',
+      '--add-dir',
+      suiteDir,
+      '--prompt',
+      'Inspect.',
+    ])
+
+    resetFakeWsl()
+    const missing = await runWsl(['Ubuntu-24.04', 'start', '--agent', 'codex', '--add-dir'])
+    assert.equal(missing.code, 1)
+    assert.match(missing.err.at(-1) ?? '', /^error: usage: /)
+    assert.equal(readCapture(), undefined)
   },
 )
 

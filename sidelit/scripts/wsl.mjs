@@ -29,7 +29,29 @@ const BOOTSTRAP = [
   '    exec node -e \'const [c,...a]=process.argv.slice(1),m="--cwd "+c+" is not an existing directory in WSL.",n=(process.env.SIDELIT_COMMAND||"sidelit")+" help";if(a.includes("--json"))process.stdout.write(JSON.stringify({ok:false,error:{code:"usage",message:m,next:n}})+"\\n");else{process.stdout.write("next: "+n+"\\n");process.stderr.write("error: usage: "+m+"\\n")}process.exit(1)\' -- "$c" "$@"',
   '  fi',
   'fi',
-  'exec node "$p" "$@"',
+  'args=(); skip=0',
+  'while [ $# -gt 0 ]; do',
+  '  a="$1"; shift',
+  '  if [ "$skip" -eq 1 ]; then args+=("$a"); skip=0; continue; fi',
+  '  case "$a" in',
+  '    --add-dir)',
+  '      if [ $# -gt 0 ]; then',
+  '        v="$1"; shift',
+  '        case "$v" in /*) ad="$v" ;; \\\\\\\\*) ad="$v" ;; *) ad=$(wslpath -u "$v" 2>/dev/null) || ad="$v" ;; esac',
+  '        args+=(--add-dir "$ad")',
+  '      else',
+  '        args+=("$a")',
+  '      fi ;;',
+  '    --add-dir=*)',
+  `      v="\${a#--add-dir=}"`,
+  '      case "$v" in /*) ad="$v" ;; \\\\\\\\*) ad="$v" ;; *) ad=$(wslpath -u "$v" 2>/dev/null) || ad="$v" ;; esac',
+  '      args+=("--add-dir=$ad") ;;',
+  '    --agent|--model|--effort|--permission|--cwd|--title|--resume|--prompt|--prompt-file|--timeout|--since|--limit|--days)',
+  '      args+=("$a"); skip=1 ;;',
+  '    *) args+=("$a") ;;',
+  '  esac',
+  'done',
+  `exec node "$p" "\${args[@]}"`,
 ].join('\n')
 
 function fail(message, json) {
@@ -78,6 +100,7 @@ const VALUE_FLAGS = new Set([
   '--effort',
   '--permission',
   '--cwd',
+  '--add-dir',
   '--title',
   '--resume',
   '--prompt',
@@ -101,11 +124,14 @@ for (let i = 0; i < rest.length; i++) {
     hasPrompt = true
     if (hasPromptFile) fail('Give the prompt with only one of --prompt or --prompt-file.', json)
   }
-  if (flag === '--cwd' || flag === '--prompt-file') {
+  if (flag === '--cwd' || flag === '--add-dir' || flag === '--prompt-file') {
     const value = eq === -1 ? rest[++i] : token.slice(eq + 1)
     if (!value || (eq === -1 && value.startsWith('--'))) fail(`${flag} needs a value.`, json)
     if (flag === '--cwd') cd = !path.win32.isAbsolute(value) && !value.startsWith('/') ? path.resolve(value) : value
-    else {
+    else if (flag === '--add-dir') {
+      const dir = !path.win32.isAbsolute(value) && !value.startsWith('/') ? path.resolve(value) : value
+      forwarded.push('--add-dir', dir)
+    } else {
       if (hasPrompt || hasPromptFile) fail('Give the prompt with only one of --prompt or --prompt-file.', json)
       hasPromptFile = true
       promptFile = value

@@ -445,6 +445,33 @@ test('codex quota keeps credits balance separate from USD spendLimit and preserv
   const pairs = new Map(quotaLines([{ agent: 'codex', ...report }])[0])
   assert.equal(pairs.get('credits'), '42')
   assert.equal(pairs.get('spendLimit'), '25/100USD')
+
+  // Partial default `codex` bucket in rateLimitsByLimitId (only primary) must still merge root secondary (7d).
+  const partialDefault = scriptRig(t, [
+    on('initialize', [reply({ userAgent: 'sidelit-test/0.177.3' })]),
+    on('account/read', [reply({ account: { type: 'chatgpt', planType: 'plus' }, requiresOpenaiAuth: false })]),
+    on('account/rateLimits/read', [
+      reply({
+        rateLimits: {
+          planType: 'plus',
+          primary: { usedPercent: 10, windowDurationMins: 300, resetsAt: RESET_5H_SEC },
+          secondary: { usedPercent: 52, windowDurationMins: 10_080, resetsAt: RESET_7D_SEC },
+        },
+        rateLimitsByLimitId: {
+          codex: {
+            limitId: 'codex',
+            primary: { usedPercent: 30, windowDurationMins: 300, resetsAt: RESET_5H_SEC },
+          },
+        },
+      }),
+    ]),
+  ])
+  const partialReport = await quotas.codex(partialDefault.command)
+  assert.equal(partialReport.ok, true)
+  assert.deepEqual(partialReport.windows, [
+    { label: '5h', usedPercent: 30, leftPercent: 70, resetsAt: new Date(RESET_5H_SEC * 1000).toISOString() },
+    { label: '7d', usedPercent: 52, leftPercent: 48, resetsAt: new Date(RESET_7D_SEC * 1000).toISOString() },
+  ])
 })
 
 // ── Claude ───────────────────────────────────────────────────────────────────
@@ -1289,6 +1316,20 @@ test('agy quota parses parallel /credits balance on >= 1.5.31, omits on error, a
   const turnedRes = await quotas.agy(turned.command)
   assert.equal(turnedRes.ok, false)
   assert.match(turnedRes.error ?? '', /model turn/i)
+
+  // Non-zero exit carrying a generative turn envelope must still fail as a contract violation.
+  const erroredTurn = agyRig(t, {
+    version: 'agy 1.5.31',
+    usage: { stdout: agyUsageJson() },
+    credits: {
+      exitCode: 1,
+      stdout: JSON.stringify({ status: 'ERROR', num_turns: 1, error: { message: 'failed mid-turn' } }),
+    },
+    acp: { exitCode: 1 },
+  })
+  const erroredTurnRes = await quotas.agy(erroredTurn.command)
+  assert.equal(erroredTurnRes.ok, false)
+  assert.match(erroredTurnRes.error ?? '', /model turn/i)
 })
 
 test('agy quota handles count-based remaining_amount buckets, denied_actions, 1970 resets, and empty group descriptions', {
