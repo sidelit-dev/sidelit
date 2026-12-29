@@ -85,6 +85,19 @@ test(
     assert.deepEqual(await close(), { cleanup: 'confirmed' })
     assert.deepEqual((await opened(t, { permission: 'readonly', checkSignIn: true })).sink.trace, ['ready'])
     assert.deepEqual((await opened(t, { permission: 'write' })).sink.trace, ['ready'])
+
+    // Setting ANTIGRAVITY_DATA_DIR to a clean folder must never bypass ~/.gemini/antigravity-cli/settings.json.
+    const prevDataDir = process.env.ANTIGRAVITY_DATA_DIR
+    const cleanDir = mkdtempSync(join(tmpdir(), 'sidelit-agy-datadir-'))
+    process.env.ANTIGRAVITY_DATA_DIR = cleanDir
+    t.after(() => {
+      if (prevDataDir === undefined) delete process.env.ANTIGRAVITY_DATA_DIR
+      else process.env.ANTIGRAVITY_DATA_DIR = prevDataDir
+      rmSync(cleanDir, { recursive: true, force: true })
+    })
+    const withDataDir = await opened(t, { permission: 'readonly' })
+    assert.deepEqual(withDataDir.sink.trace, ['closed config'])
+    assert.equal(withDataDir.launch(), undefined)
   },
 )
 

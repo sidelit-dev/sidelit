@@ -8,8 +8,7 @@ import { type Agent, AgentError, type ErrorKind } from '../types.ts'
 import { acp, type Dialect, fields, string } from './acp.ts'
 
 function hostFile(...parts: string[]) {
-  const custom = parts[0] === 'antigravity-cli' ? process.env.ANTIGRAVITY_DATA_DIR?.trim() : ''
-  const file = custom ? join(custom, ...parts.slice(1)) : join(homedir(), '.gemini', ...parts)
+  const file = join(homedir(), '.gemini', ...parts)
   try {
     const text = readFileSync(file, 'utf8').trim()
     return text ? fields(JSON.parse(text)) : {}
