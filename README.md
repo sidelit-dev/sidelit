@@ -105,6 +105,12 @@ Forward commands into a WSL distro with clean Linux `PATH` and automatic Windows
 node "<skill>/scripts/wsl.mjs" Ubuntu-24.04 start --agent codex --cwd "C:\repo" --prompt-file brief.md
 ```
 
+## Common Use Cases
+
+- **Call Codex, Claude Code, or Antigravity from any host agent**: unlike one-way plugins (e.g. Claude-only Codex wrappers), `sidelit` works symmetrically whether your primary workspace is **Antigravity (`agy`)**, **Claude Code / Claude Desktop**, or **Codex**.
+- **Parallel cross-model blind code reviews**: launch two different model families on the same repo simultaneously, wait for both, and inspect independent findings with persistent multi-turn follow-ups (`send`) instead of one-shot shell diffs.
+- **Zero-token quota & model inspection**: run `npx sidelit quota` or `npx sidelit models` to check remaining 5-hour/weekly windows and available reasoning efforts across local or WSL CLIs.
+
 ## When Not to Use `sidelit`
 
 - **Single-model parallel work** or **trivial edits (<25 lines)**: your coordinator's built-in subagents are faster.
