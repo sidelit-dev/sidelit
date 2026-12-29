@@ -1,6 +1,8 @@
 // The generic ACP adapter: any program that speaks the Agent Client Protocol, with nothing known about its vendor.
 import assert from 'node:assert/strict'
-import { readdirSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { Duplex } from 'node:stream'
 import { type TestContext, test } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -1088,6 +1090,19 @@ test(
     const agyArgs = agyRig.launch()?.args ?? []
     assert.equal(agyArgs[agyArgs.indexOf('--add-dir') + 1], extraDir)
     assert.deepEqual(agyRig.frames('session/new')[0]?.params?.additionalDirectories, [extraDir])
+
+    // Agy readonly walks upward from cwd (up to .git) and refuses startup when a parent repo has .agents/hooks.json.
+    const repoRoot = mkdtempSync(join(tmpdir(), 'sidelit-agy-parent-'))
+    t.after(() => rmSync(repoRoot, { recursive: true, force: true }))
+    const subCwd = join(repoRoot, 'packages', 'sub')
+    mkdirSync(join(repoRoot, '.git'), { recursive: true })
+    mkdirSync(join(repoRoot, '.agents'), { recursive: true })
+    mkdirSync(subCwd, { recursive: true })
+    writeFileSync(join(repoRoot, '.agents', 'hooks.json'), '{}', 'utf8')
+
+    const refused = open(t, agy.create, agyScript, { cwd: subCwd, permission: 'readonly' })
+    await refused.sink.until('closed config')
+    assert.match(refused.sink.of('closed')[0]?.message ?? '', /\.agents\//)
   },
 )
 

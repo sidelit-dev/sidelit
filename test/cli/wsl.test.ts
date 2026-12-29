@@ -33,7 +33,13 @@ const NOT_INHERITED = new Set([
   'AI_AGENT',
   'WSLENV',
 ])
-const COORDINATOR = ['ANTIGRAVITY_CONVERSATION_ID', 'CODEX_THREAD_ID', 'CLAUDE_CODE_SESSION_ID', 'CLAUDECODE']
+const COORDINATOR = [
+  'ANTIGRAVITY_CONVERSATION_ID',
+  'ANTIGRAVITY_AGENT',
+  'CODEX_THREAD_ID',
+  'CLAUDE_CODE_SESSION_ID',
+  'CLAUDECODE',
+]
 const inherited = Object.fromEntries(
   Object.entries(process.env).filter(
     ([name]) => !NOT_INHERITED.has(name.toUpperCase()) && !name.toUpperCase().startsWith('SIDELIT_'),

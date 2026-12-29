@@ -164,7 +164,13 @@ const wslArgs = [
   ...forwarded,
 ]
 // Without these the Linux side cannot tell which conversation owns the session it starts.
-const COORDINATOR_MARKERS = ['ANTIGRAVITY_CONVERSATION_ID', 'CODEX_THREAD_ID', 'CLAUDE_CODE_SESSION_ID', 'CLAUDECODE']
+const COORDINATOR_MARKERS = [
+  'ANTIGRAVITY_CONVERSATION_ID',
+  'ANTIGRAVITY_AGENT',
+  'CODEX_THREAD_ID',
+  'CLAUDE_CODE_SESSION_ID',
+  'CLAUDECODE',
+]
 const wslEnv = [
   'SIDELIT_COMMAND/u',
   'SIDELIT_KEEP_ALIVE/u',

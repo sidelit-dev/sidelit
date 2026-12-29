@@ -1530,6 +1530,59 @@ test(
   },
 )
 
+test(
+  'thread/compacted resets lastUsageTotal so a post-compaction lower counter counts while out-of-order replays stay ignored',
+  opts,
+  async (t) => {
+    const usageNote = (turnId: string, lastIn: number, lastOut: number, totalIn: number, totalOut: number) =>
+      note('thread/tokenUsage/updated', {
+        turnId,
+        tokenUsage: {
+          last: { inputTokens: lastIn, cachedInputTokens: 0, outputTokens: lastOut, totalTokens: lastIn + lastOut },
+          total: {
+            inputTokens: totalIn,
+            cachedInputTokens: 0,
+            outputTokens: totalOut,
+            totalTokens: totalIn + totalOut,
+          },
+        },
+      })
+
+    const { sink, session } = await opened(t, {}, [
+      turn(
+        [
+          usageNote('turn-1', 1000, 100, 1000, 100),
+          // Out-of-order replay lower than 1000 without compaction must still be ignored.
+          usageNote('turn-1', 400, 40, 400, 40),
+          says('Before compaction.', 'turn-1'),
+          completed('turn-1'),
+        ],
+        'turn-1',
+      ),
+      turn(
+        [
+          note('thread/compacted', {}),
+          // Post-compaction cumulative counter resets lower (200 < 1000) and MUST be counted.
+          usageNote('turn-2', 200, 25, 200, 25),
+          says('After compaction.', 'turn-2'),
+          completed('turn-2'),
+        ],
+        'turn-2',
+      ),
+    ])
+
+    session.prompt('First.')
+    await sink.until('end', 1)
+    session.prompt('Second.')
+    await sink.until('end', 2)
+
+    assert.deepEqual(sink.of('usage'), [
+      { inputTokens: 1000, cachedInputTokens: 0, outputTokens: 100 },
+      { inputTokens: 200, cachedInputTokens: 0, outputTokens: 25 },
+    ])
+  },
+)
+
 // ── The script ──────────────────────────────────────────────────────────────
 
 interface Setup extends Partial<OpenOptions> {

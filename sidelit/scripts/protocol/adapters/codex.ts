@@ -396,7 +396,10 @@ function open(command: Command, options: OpenOptions, sink: Sink): Session {
       return
     }
     if (type === 'contextCompaction') {
-      if (done) sink.event({ type: 'notice', kind: 'compacted', text: 'Codex compacted the conversation context.' })
+      if (done) {
+        lastUsageTotal = undefined
+        sink.event({ type: 'notice', kind: 'compacted', text: 'Codex compacted the conversation context.' })
+      }
       return
     }
     if (type === 'collabAgentToolCall') {
@@ -503,8 +506,10 @@ function open(command: Command, options: OpenOptions, sink: Sink): Session {
     }
     if (method === 'thread/compacted') {
       sink.progress({})
-      if (p.threadId === threadId)
+      if (p.threadId === threadId) {
+        lastUsageTotal = undefined
         sink.event({ type: 'notice', kind: 'compacted', text: 'Codex compacted the conversation context.' })
+      }
       return
     }
     if (method === 'collabAgentToolCall' || method === 'subAgentActivity') {

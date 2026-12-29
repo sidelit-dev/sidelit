@@ -1,20 +1,33 @@
 // Starts Antigravity with the session's permission policy and interprets its extensions to ACP.
 import { existsSync, readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import type { RpcError } from '../rpc.ts'
 import type { Command } from '../spawn.ts'
 import { type Agent, AgentError, type ErrorKind } from '../types.ts'
 import { acp, type Dialect, fields, string } from './acp.ts'
 
 function hostFile(...parts: string[]) {
-  const file = join(homedir(), '.gemini', ...parts)
+  const custom = parts[0] === 'antigravity-cli' ? process.env.ANTIGRAVITY_DATA_DIR?.trim() : ''
+  const file = custom ? join(custom, ...parts.slice(1)) : join(homedir(), '.gemini', ...parts)
   try {
     const text = readFileSync(file, 'utf8').trim()
     return text ? fields(JSON.parse(text)) : {}
   } catch (error) {
     if (fields(error).code === 'ENOENT') return {}
     throw new AgentError('config', `Cannot read ${file}. Check its permissions and JSON syntax.`)
+  }
+}
+
+function hasWorkspaceConfig(dir: string): boolean {
+  let cur = resolve(dir)
+  for (;;) {
+    if (existsSync(join(cur, '.agents', 'hooks.json')) || existsSync(join(cur, '.agents', 'mcp_config.json')))
+      return true
+    if (existsSync(join(cur, '.git'))) return false
+    const parent = dirname(cur)
+    if (parent === cur) return false
+    cur = parent
   }
 }
 
@@ -77,9 +90,7 @@ const dialect = (checkSignIn: boolean): Dialect => ({
   },
   launch(permission, warn, cwd, addDirs) {
     const roots = [cwd, ...(addDirs ?? [])].filter((d): d is string => Boolean(d))
-    const workspaceConfig = roots.some(
-      (dir) => existsSync(join(dir, '.agents', 'hooks.json')) || existsSync(join(dir, '.agents', 'mcp_config.json')),
-    )
+    const workspaceConfig = roots.some(hasWorkspaceConfig)
     if (!checkSignIn && permission === 'readonly') {
       const settings = hostFile('antigravity-cli', 'settings.json')
       const tp = string(settings.toolPermission)?.trim()
