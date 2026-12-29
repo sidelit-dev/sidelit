@@ -8,7 +8,9 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { claimLock, homeDir, isPidAlive, type Meta, readEvents, readMeta } from '../host/store.ts'
 
-const WORKER = fileURLToPath(new URL('../host/worker.ts', import.meta.url))
+const WORKER = fileURLToPath(
+  new URL(`../host/worker${import.meta.url.endsWith('.js') ? '.js' : '.ts'}`, import.meta.url),
+)
 const TASKKILL = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'taskkill.exe')
 const READY_WAIT_MS = 75_000
 
