@@ -256,7 +256,7 @@ test("the launching agent's session markers do not reach the CLI, the person's s
       'CLAUDE_CODE_MAX_OUTPUT_TOKENS',
       'CLAUDE_CODE_API_KEY_HELPER_TTL_MS',
     ],
-    ...['ANTHROPIC_BASE_URL', 'CLAUDE_CONFIG_DIR', 'CODEX_HOME', 'CODEX_CA_CERTIFICATE'],
+    ...['ANTHROPIC_BASE_URL', 'CLAUDE_CONFIG_DIR', 'CODEX_HOME', 'CODEX_CA_CERTIFICATE', 'ANTIGRAVITY_DATA_DIR'],
   ]
   setEnv(t, Object.fromEntries([...markers, ...settings].map((name) => [name, 'from the service'])))
 
@@ -274,6 +274,8 @@ test('dropSessionMarkers removes session markers in place while keeping user aut
     CLAUDE_CODE_SESSION_ID: 'sess-1',
     Claude_Code_Not_Invented_Yet: 'strip-me',
     ANTIGRAVITY_AGENT: '1',
+    ANTIGRAVITY_CONVERSATION_ID: 'conv-1',
+    ANTIGRAVITY_DATA_DIR: '/home/user/.antigravity-custom',
     CODEX_CA_CERTIFICATE: '/etc/ssl/codex-ca.pem',
     CODEX_HOME: '/home/user/.codex',
     CLAUDE_CONFIG_DIR: '/home/user/.claude',
@@ -285,6 +287,7 @@ test('dropSessionMarkers removes session markers in place while keeping user aut
   }
   dropSessionMarkers(env)
   assert.deepEqual(env, {
+    ANTIGRAVITY_DATA_DIR: '/home/user/.antigravity-custom',
     CODEX_CA_CERTIFICATE: '/etc/ssl/codex-ca.pem',
     CODEX_HOME: '/home/user/.codex',
     CLAUDE_CONFIG_DIR: '/home/user/.claude',

@@ -17,9 +17,14 @@ function version(file: string, args: string[]): Promise<string> {
   delete env.ELECTRON_RUN_AS_NODE
   delete env.CHROME_CRASHPAD_PIPE_NAME
   return new Promise((resolve) => {
-    execFile(file, [...args, '--version'], { timeout: VERSION_MS, windowsHide: true, env }, (error, stdout) => {
-      resolve(error ? `unknown (${error.message.split('\n')[0]})` : stdout.trim().split('\n')[0]?.trim() || 'unknown')
-    })
+    execFile(
+      file,
+      [...args, '--version'],
+      { cwd: os.tmpdir(), timeout: VERSION_MS, windowsHide: true, env },
+      (error, stdout) => {
+        resolve(error ? `unknown (${error.message.split('\n')[0]})` : stdout.trim().split('\n')[0]?.trim() || 'unknown')
+      },
+    )
   })
 }
 

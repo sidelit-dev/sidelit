@@ -191,7 +191,8 @@ const hasParentMarker = (env: NodeJS.ProcessEnv) =>
 
 function isSessionMarker(key: string, fromParent: boolean): boolean {
   const folded = key.toUpperCase()
-  if (sessionMarkers.has(folded) || folded.startsWith('ANTIGRAVITY_')) return true
+  if (sessionMarkers.has(folded) || (folded.startsWith('ANTIGRAVITY_') && folded !== 'ANTIGRAVITY_DATA_DIR'))
+    return true
   return fromParent && folded.startsWith('CLAUDE_CODE_') && !sharedSettings.test(folded)
 }
 

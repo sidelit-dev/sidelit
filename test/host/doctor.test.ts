@@ -460,6 +460,26 @@ test(
   },
 )
 
+test('doctor probes CLI --version from os.tmpdir() instead of the caller workspace', opts, (t) => {
+  const { doctor, bin, dir } = rig(t)
+  const callerWorkspace = join(dir, 'untrusted-caller-workspace')
+  mkdirSync(callerWorkspace)
+  const logFile = join(bin, 'version-cwd.jsonl')
+  installOneShotCli(bin, 'claude', '2.1.220 (Claude Code)', logFile, ['process.exit(2)'])
+
+  const run = doctor(callerWorkspace)
+  assert.equal(run.code, 0, run.stderr)
+
+  const entries = readFileSync(logFile, 'utf8')
+    .split('\n')
+    .filter(Boolean)
+    .map((line) => JSON.parse(line) as { name: string; args: string[]; cwd: string })
+  const versionCall = entries.find((entry) => entry.name === 'claude' && entry.args.includes('--version'))
+  assert.ok(versionCall, `expected claude --version call in ${JSON.stringify(entries)}`)
+  assert.equal(realpathSync.native(versionCall.cwd), realpathSync.native(tmpdir()))
+  assert.notEqual(realpathSync.native(versionCall.cwd), realpathSync.native(callerWorkspace))
+})
+
 // ── Helpers ─────────────────────────────────────────────────────────────────
 
 type Row = Map<string, string>
@@ -594,7 +614,7 @@ function installOneShotCli(bin: string, name: string, version: string, logFile: 
     [
       "import { appendFileSync } from 'node:fs'",
       'const args = process.argv.slice(2)',
-      `appendFileSync(${JSON.stringify(logFile)}, JSON.stringify({ name: ${JSON.stringify(name)}, args }) + '\\n')`,
+      `appendFileSync(${JSON.stringify(logFile)}, JSON.stringify({ name: ${JSON.stringify(name)}, args, cwd: process.cwd() }) + '\\n')`,
       `if (args.includes('--version')) { process.stdout.write(${JSON.stringify(`${version}\n`)}); process.exit(0) }`,
       ...handlerLines,
       '',
