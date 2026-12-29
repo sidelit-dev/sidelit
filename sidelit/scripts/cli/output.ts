@@ -90,29 +90,68 @@ export function quotaLines(
     agent: string
     ok: boolean
     plan?: string
-    windows?: { label: string; leftPercent: number; resetsAt?: string }[]
-    credits?: { balance?: number; unlimited?: boolean; unit?: string }
+    workspace?: string
+    windows?: { label: string; leftPercent?: number; resetsAt?: string; remaining?: number; severity?: string }[]
+    credits?: {
+      balance?: number
+      unlimited?: boolean
+      unit?: string
+      used?: number
+      limit?: number
+      usedPercent?: number
+      limitReached?: true
+    }
+    spendLimit?: {
+      used?: number
+      limit?: number
+      unlimited?: boolean
+      unit: string
+      usedPercent?: number
+      limitReached?: true
+    }
     note?: string
     error?: string
   }[],
 ): Pairs[] {
   const at = (iso?: string) => (iso ? `@${iso.slice(0, 16)}Z` : '')
+  const formatBudget = (b: {
+    balance?: number
+    unlimited?: boolean
+    unit?: string
+    used?: number
+    limit?: number
+    usedPercent?: number
+    limitReached?: true
+  }) => {
+    const unit = b.unit && b.unit !== 'credits' ? b.unit : ''
+    const parts: string[] = []
+    if (b.balance !== undefined) parts.push(`${b.balance}${unit}`)
+    if (b.used !== undefined && b.limit !== undefined) parts.push(`${b.used}/${b.limit}${unit}`)
+    else if (b.limit !== undefined) parts.push(`limit:${b.limit}${unit}`)
+    else if (b.used !== undefined) parts.push(`${b.used}${unit}`)
+    else if (b.usedPercent !== undefined) parts.push(`${b.usedPercent}%used`)
+    if (b.unlimited) parts.push('unlimited')
+    if (b.limitReached) parts.push('reached')
+    return parts.length ? parts.join(',') : 'enabled'
+  }
   return rows.map((r): Pairs => {
     const pairs: Pairs = [
       ['agent', r.agent],
       ['ok', String(r.ok)],
       ['plan', r.plan],
+      ['workspace', r.workspace],
     ]
-    for (const w of r.windows ?? []) pairs.push([quotaKey(w.label), `${w.leftPercent}%left${at(w.resetsAt)}`])
-    if (r.credits) {
-      const unit = r.credits.unit && r.credits.unit !== 'credits' ? r.credits.unit : ''
-      const value = r.credits.unlimited
-        ? 'unlimited'
-        : r.credits.balance !== undefined
-          ? `${r.credits.balance}${unit}`
-          : 'enabled'
-      pairs.push(['credits', value])
+    for (const w of r.windows ?? []) {
+      const value =
+        w.leftPercent !== undefined
+          ? `${w.leftPercent}%left${w.remaining !== undefined ? `(${w.remaining})` : ''}`
+          : w.remaining !== undefined
+            ? `${w.remaining}left`
+            : w.severity || 'unknown'
+      pairs.push([quotaKey(w.label), `${value}${at(w.resetsAt)}`])
     }
+    if (r.credits) pairs.push(['credits', formatBudget(r.credits)])
+    if (r.spendLimit) pairs.push(['spendLimit', formatBudget(r.spendLimit)])
     pairs.push(['note', r.note], ['error', r.error])
     return pairs
   })

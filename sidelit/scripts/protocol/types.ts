@@ -88,24 +88,61 @@ export interface TurnEnd {
 
 export interface QuotaWindow {
   label: string
-  usedPercent: number
-  leftPercent: number
+  usedPercent?: number
+  leftPercent?: number
   resetsAt?: string
+  scope?: string
+  severity?: string
+  active?: true
+  remaining?: number
 }
 
 export interface QuotaCredits {
   balance?: number
   unlimited?: boolean
   unit?: string
+  used?: number
+  limit?: number
+  usedPercent?: number
+  limitReached?: true
+  resetsAt?: string
+}
+
+export interface QuotaSpendLimit {
+  used?: number
+  limit?: number
+  unlimited?: boolean
+  unit: string
+  usedPercent?: number
+  limitReached?: true
+  resetsAt?: string
 }
 
 export interface QuotaReport {
   ok: boolean
   plan?: string
+  workspace?: string
   windows?: QuotaWindow[]
   credits?: QuotaCredits
+  spendLimit?: QuotaSpendLimit
   note?: string
   error?: string
+}
+
+export interface FastAuthResult {
+  status: 'ok' | 'unauthenticated' | 'fallback'
+  authMethod?: string
+  planTier?: string
+  loginExpiresAt?: string
+  warning?: string
+  problem?: string
+  fix?: string
+}
+
+export interface SandboxReadiness {
+  status: 'ready' | 'notConfigured' | 'updateRequired'
+  problem?: string
+  fix?: string
 }
 
 export interface ModelInfo {

@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { after, type TestContext, test } from 'node:test'
 import { pathToFileURL } from 'node:url'
+import { quotaLines } from '../../sidelit/scripts/cli/output.ts'
 import type { Command } from '../../sidelit/scripts/protocol/spawn.ts'
 import { type Frame, on, type Rule, refuse, reply } from './recording-sink.ts'
 
@@ -64,7 +65,7 @@ test('codex quota sends initialize, initialized, and account/rateLimits/read wit
   const sent = priced.frames()
   assert.deepEqual(
     sent.map((frame) => frame.method),
-    ['initialize', 'initialized', 'account/rateLimits/read'],
+    ['initialize', 'initialized', 'account/read', 'account/rateLimits/read'],
   )
   assert.equal(JSON.stringify(sent).includes('"jsonrpc"'), false)
   assert.equal(realpathSync.native(priced.launches()[0]?.cwd ?? ''), EXPECTED_TMP)
@@ -242,6 +243,208 @@ test('codex and claude quota fail promptly with the protocol or connection error
       assert.doesNotMatch(report.error, /timed?\s*out/i, `${name} (${mode}): ${report.error}`)
     }
   }
+})
+
+test('codex quota uses account/read for chatgpt, apiKey, amazonBedrock, gcp, and signed-out states', {
+  timeout: 30_000,
+}, async (t) => {
+  for (const [account, expectedPlan] of [
+    [{ type: 'apiKey' }, 'api_key'],
+    [{ type: 'amazonBedrock' }, 'amazon_bedrock'],
+    [{ type: 'gcp' }, 'gcp'],
+  ] as const) {
+    const rig = scriptRig(t, [
+      on('initialize', [reply({ userAgent: 'sidelit-test/0.177.3' })]),
+      on('account/read', [reply({ account, requiresOpenaiAuth: false })]),
+    ])
+    const report = await quotas.codex(rig.command)
+    assert.equal(report.ok, true, expectedPlan)
+    assert.equal(report.plan, expectedPlan)
+    assert.ok(report.note && report.note.length > 0, expectedPlan)
+    assert.deepEqual(
+      rig.frames().map((frame) => frame.method),
+      ['initialize', 'initialized', 'account/read'],
+      expectedPlan,
+    )
+  }
+
+  const signedOut = scriptRig(t, [
+    on('initialize', [reply({ userAgent: 'sidelit-test/0.177.3' })]),
+    on('account/read', [reply({ account: null, requiresOpenaiAuth: true })]),
+  ])
+  const signedOutReport = await quotas.codex(signedOut.command)
+  assert.equal(signedOutReport.ok, false)
+  assert.match(signedOutReport.error ?? '', /not signed in/i)
+
+  const workspace = scriptRig(t, [
+    on('initialize', [reply({ userAgent: 'sidelit-test/0.177.3' })]),
+    on('account/read', [
+      reply({
+        account: { type: 'chatgpt', email: 'dev@example.com', planType: 'business', workspaceName: 'Acme Corp' },
+        requiresOpenaiAuth: false,
+      }),
+    ]),
+    on('account/rateLimits/read', [
+      reply({
+        rateLimits: {
+          primary: { usedPercent: 18, windowDurationMins: 300, resetsAt: RESET_5H_SEC },
+        },
+      }),
+    ]),
+  ])
+  const wsReport = await quotas.codex(workspace.command)
+  assert.equal(wsReport.ok, true)
+  assert.equal(wsReport.plan, 'business')
+  assert.equal(wsReport.workspace, 'Acme Corp')
+  assert.deepEqual(wsReport.windows, [
+    { label: '5h', usedPercent: 18, leftPercent: 82, resetsAt: new Date(RESET_5H_SEC * 1000).toISOString() },
+  ])
+})
+
+test('codex quota parses multi-bucket rateLimitsByLimitId, spend controls, and numeric or unlimited individualLimit', {
+  timeout: 30_000,
+}, async (t) => {
+  const multi = scriptRig(t, [
+    on('initialize', [reply({ userAgent: 'sidelit-test/0.177.3' })]),
+    on('account/read', [
+      reply({
+        account: { type: 'chatgpt', planType: 'team', workspaceName: 'Eng' },
+        requiresOpenaiAuth: false,
+      }),
+    ]),
+    on('account/rateLimits/read', [
+      reply({
+        ordinaryUsageAllowed: false,
+        rateLimits: {
+          planType: 'team',
+          spendControlReached: true,
+          rateLimitReachedType: 'usage_limit_reached',
+          individualLimit: {
+            unit: 'usd',
+            limit: 500,
+            used: 500,
+            remainingPercent: 0,
+            resetsAt: RESET_7D_SEC,
+          },
+        },
+        rateLimitsByLimitId: {
+          codex_spark: {
+            limitId: 'codex_spark',
+            limitName: 'Spark',
+            rateLimitReachedType: 'usage_limit_reached',
+            primary: { usedPercent: 100, windowDurationMins: 300, resetsAt: RESET_5H_SEC },
+          },
+          codex: {
+            limitId: 'codex',
+            planType: 'team',
+            primary: { usedPercent: 40, windowDurationMins: 300, resetsAt: RESET_5H_SEC },
+            secondary: { usedPercent: 70, windowDurationMins: 10_080, resetsAt: RESET_7D_SEC },
+          },
+        },
+      }),
+    ]),
+  ])
+
+  const report = await quotas.codex(multi.command)
+  assert.equal(report.ok, true)
+  assert.equal(report.plan, 'team')
+  assert.equal(report.workspace, 'Eng')
+  assert.deepEqual(report.windows, [
+    { label: '5h', usedPercent: 40, leftPercent: 60, resetsAt: new Date(RESET_5H_SEC * 1000).toISOString() },
+    { label: '7d', usedPercent: 70, leftPercent: 30, resetsAt: new Date(RESET_7D_SEC * 1000).toISOString() },
+    {
+      label: 'Spark 5h',
+      usedPercent: 100,
+      leftPercent: 0,
+      resetsAt: new Date(RESET_5H_SEC * 1000).toISOString(),
+      scope: 'codex_spark',
+      severity: 'limit_reached',
+    },
+  ])
+  assert.equal(report.credits, undefined)
+  assert.deepEqual(report.spendLimit, {
+    unit: 'USD',
+    used: 500,
+    limit: 500,
+    usedPercent: 100,
+    limitReached: true,
+    resetsAt: new Date(RESET_7D_SEC * 1000).toISOString(),
+  })
+  assert.match(report.note ?? '', /usage limit reached/i)
+  assert.match(report.note ?? '', /spend control/i)
+
+  const unlimited = scriptRig(t, [
+    on('initialize', [reply({ userAgent: 'sidelit-test/0.177.3' })]),
+    on('account/read', [reply({ account: { type: 'chatgpt', planType: 'enterprise' }, requiresOpenaiAuth: false })]),
+    on('account/rateLimits/read', [
+      reply({
+        rateLimits: {
+          planType: 'enterprise',
+          primary: { usedPercent: 5, windowDurationMins: 300 },
+          individualLimit: { unit: 'usd', limit: 'unlimited', used: 42.5 },
+        },
+      }),
+    ]),
+  ])
+  const unlReport = await quotas.codex(unlimited.command)
+  assert.equal(unlReport.ok, true)
+  assert.equal(unlReport.credits, undefined)
+  assert.deepEqual(unlReport.spendLimit, { unit: 'USD', unlimited: true, used: 42.5 })
+})
+
+test('codex quota keeps credits balance separate from USD spendLimit and preserves root windows on partial rateLimitsByLimitId', {
+  timeout: 30_000,
+}, async (t) => {
+  const rig = scriptRig(t, [
+    on('initialize', [reply({ userAgent: 'sidelit-test/0.177.3' })]),
+    on('account/read', [
+      reply({ account: { type: 'chatgpt', planType: 'business', workspaceName: 'Acme' }, requiresOpenaiAuth: false }),
+    ]),
+    on('account/rateLimits/read', [
+      reply({
+        rateLimits: {
+          planType: 'business',
+          primary: { usedPercent: 20, windowDurationMins: 300, resetsAt: RESET_5H_SEC },
+          secondary: { usedPercent: 45, windowDurationMins: 10_080, resetsAt: RESET_7D_SEC },
+          credits: { hasCredits: true, unlimited: false, balance: '42' },
+          individualLimit: { unit: 'usd', limit: 100, used: 25, resetsAt: RESET_7D_SEC },
+        },
+        // Supplemental model bucket only — root 5h/7d windows must still be preserved ahead of it.
+        rateLimitsByLimitId: {
+          codex_spark: {
+            limitId: 'codex_spark',
+            limitName: 'Spark',
+            primary: { usedPercent: 60, windowDurationMins: 300, resetsAt: RESET_5H_SEC },
+          },
+        },
+      }),
+    ]),
+  ])
+
+  const report = await quotas.codex(rig.command)
+  assert.equal(report.ok, true)
+  assert.deepEqual(report.credits, { balance: 42, unit: 'credits' })
+  assert.deepEqual(report.spendLimit, {
+    unit: 'USD',
+    used: 25,
+    limit: 100,
+    usedPercent: 25,
+    resetsAt: new Date(RESET_7D_SEC * 1000).toISOString(),
+  })
+  assert.deepEqual(report.windows, [
+    { label: '5h', usedPercent: 20, leftPercent: 80, resetsAt: new Date(RESET_5H_SEC * 1000).toISOString() },
+    { label: '7d', usedPercent: 45, leftPercent: 55, resetsAt: new Date(RESET_7D_SEC * 1000).toISOString() },
+    {
+      label: 'Spark 5h',
+      usedPercent: 60,
+      leftPercent: 40,
+      resetsAt: new Date(RESET_5H_SEC * 1000).toISOString(),
+      scope: 'codex_spark',
+    },
+  ])
+  const pairs = new Map(quotaLines([{ agent: 'codex', ...report }])[0])
+  assert.equal(pairs.get('credits'), '42')
+  assert.equal(pairs.get('spendLimit'), '25/100USD')
 })
 
 // ── Claude ───────────────────────────────────────────────────────────────────
@@ -449,6 +652,107 @@ test('claude quota ignores an out-of-order control_response for request_id 2 arr
     .filter((frame) => frame.type === 'control_request')
     .map((frame) => frame.request?.subtype)
   assert.deepEqual(subtypes, ['initialize', 'get_usage'])
+})
+
+test('claude quota prefers canonical rate_limits.limits[] and surfaces extra_usage monthly cap and limitReached', {
+  timeout: 30_000,
+}, async (t) => {
+  const rig = scriptRig(t, [
+    on(claudeControl('initialize'), [
+      claudeOk({
+        account: { apiProvider: 'firstParty', tokenSource: 'oauth', apiKeySource: 'none', subscriptionType: 'max' },
+      }),
+    ]),
+    on(claudeControl('get_usage'), [
+      claudeOk({
+        subscription_type: 'max',
+        rate_limits_available: true,
+        rate_limits: {
+          five_hour: { utilization: 99, resets_at: '2026-12-24T12:00:00Z' },
+          seven_day: { utilization: 99, resets_at: '2026-12-30T00:00:00Z' },
+          limits: [
+            {
+              kind: 'session',
+              percent: 30,
+              percent_precise: 30.4,
+              is_active: true,
+              resets_at: '2026-12-24T12:00:00Z',
+            },
+            {
+              kind: 'weekly_all',
+              percent_precise: 66.8,
+              resets_at: '2026-12-30T00:00:00Z',
+            },
+            {
+              kind: 'weekly_opus',
+              group: 'weekly',
+              scope: 'opus',
+              percent: 85,
+              severity: 'warning',
+              resets_at: '2026-12-30T00:00:00Z',
+            },
+          ],
+          extra_usage: {
+            is_enabled: true,
+            currency: 'USD',
+            decimal_places: 2,
+            monthly_limit: 10_000,
+            used_credits: 2_500,
+            utilization: 25,
+            spend_limit_reached: false,
+          },
+        },
+      }),
+    ]),
+  ])
+
+  const report = await quotas.claude(rig.command)
+  assert.equal(report.ok, true)
+  assert.equal(report.plan, 'max')
+  assert.deepEqual(report.windows, [
+    { label: '5h', usedPercent: 30.4, leftPercent: 69.6, resetsAt: '2026-12-24T12:00:00.000Z', active: true },
+    { label: '7d', usedPercent: 66.8, leftPercent: 33.2, resetsAt: '2026-12-30T00:00:00.000Z' },
+    {
+      label: '7d_opus',
+      usedPercent: 85,
+      leftPercent: 15,
+      resetsAt: '2026-12-30T00:00:00.000Z',
+      scope: 'opus',
+      severity: 'warning',
+    },
+  ])
+  assert.deepEqual(report.credits, { used: 25, limit: 100, usedPercent: 25, unit: 'USD' })
+  assert.equal(report.note, undefined)
+
+  const capped = scriptRig(t, [
+    on(claudeControl('initialize'), [
+      claudeOk({
+        account: { apiProvider: 'firstParty', tokenSource: 'oauth', apiKeySource: 'none', subscriptionType: 'pro' },
+      }),
+    ]),
+    on(claudeControl('get_usage'), [
+      claudeOk({
+        subscription_type: 'pro',
+        rate_limits_available: true,
+        rate_limits: {
+          limits: [{ kind: 'session', percent: 100 }],
+          extra_usage: {
+            is_enabled: true,
+            currency: 'USD',
+            decimal_places: 2,
+            monthly_limit: 5_000,
+            used_credits: 5_000,
+            utilization: 100,
+            spend_limit_reached: true,
+          },
+        },
+      }),
+    ]),
+  ])
+  const cappedReport = await quotas.claude(capped.command)
+  assert.equal(cappedReport.ok, true)
+  assert.equal(cappedReport.credits?.limitReached, true)
+  assert.match(cappedReport.note ?? '', /extra usage spend limit reached/i)
 })
 
 // ── Agy ──────────────────────────────────────────────────────────────────────
@@ -935,6 +1239,200 @@ test('agy quota resolves Timed out within a bounded time even when proc.close() 
   assert.ok(parsed.elapsedMs < boundMs, `expected bounded resolution < ${boundMs} ms, got ${parsed.elapsedMs} ms`)
 })
 
+test('agy quota parses parallel /credits balance on >= 1.5.31, omits on error, and rejects model-turn envelopes', {
+  timeout: 30_000,
+}, async (t) => {
+  const withCredits = agyRig(t, {
+    version: 'agy 1.5.31',
+    usage: { stdout: agyUsageJson() },
+    credits: {
+      stdout: JSON.stringify({
+        conversation_id: '',
+        status: 'SUCCESS',
+        num_turns: 0,
+        command: { name: 'credits', data: { remaining_credits: 420.5 } },
+      }),
+    },
+    acp: { exitCode: 1 },
+  })
+  const report = await quotas.agy(withCredits.command)
+  assert.equal(report.ok, true)
+  assert.deepEqual(report.credits, { balance: 420.5, unit: 'credits' })
+
+  for (const credits of [
+    { exitCode: 1, stderr: 'Not supported for Workspace accounts\n' },
+    { stdout: JSON.stringify({ status: 'ERROR', error: { message: 'Unsupported' } }) },
+  ]) {
+    const omitted = agyRig(t, {
+      version: 'agy 1.5.31',
+      usage: { stdout: agyUsageJson() },
+      credits,
+      acp: { exitCode: 1 },
+    })
+    const res = await quotas.agy(omitted.command)
+    assert.equal(res.ok, true)
+    assert.equal(res.credits, undefined)
+  }
+
+  const turned = agyRig(t, {
+    version: 'agy 1.5.31',
+    usage: { stdout: agyUsageJson() },
+    credits: {
+      stdout: JSON.stringify({
+        status: 'SUCCESS',
+        num_turns: 1,
+        command: { name: 'credits', data: { remaining_credits: 99 } },
+      }),
+    },
+    acp: { exitCode: 1 },
+  })
+  const turnedRes = await quotas.agy(turned.command)
+  assert.equal(turnedRes.ok, false)
+  assert.match(turnedRes.error ?? '', /model turn/i)
+})
+
+test('agy quota handles count-based remaining_amount buckets, denied_actions, 1970 resets, and empty group descriptions', {
+  timeout: 30_000,
+}, async (t) => {
+  const counts = agyRig(t, {
+    usage: {
+      stdout: JSON.stringify({
+        conversation_id: '',
+        status: 'SUCCESS',
+        num_turns: 0,
+        command: {
+          name: 'usage',
+          data: {
+            groups: [
+              {
+                name: 'Requests',
+                buckets: [
+                  {
+                    id: 'daily-count',
+                    remaining_amount: 15,
+                    total_amount: 60,
+                    reset_time: '1970-01-01T12:00:00Z',
+                  },
+                  {
+                    id: 'blocked-bucket',
+                    denied_actions: ['send_message'],
+                  },
+                ],
+              },
+            ],
+          },
+        },
+      }),
+    },
+    acp: { exitCode: 1 },
+  })
+  const countsReport = await quotas.agy(counts.command)
+  assert.equal(countsReport.ok, true)
+  assert.deepEqual(countsReport.windows, [
+    { label: 'daily-count', usedPercent: 75, leftPercent: 25, remaining: 15 },
+    { label: 'blocked-bucket', usedPercent: 100, leftPercent: 0, severity: 'limit_reached' },
+  ])
+
+  const empty = agyRig(t, {
+    usage: {
+      stdout: JSON.stringify({
+        conversation_id: '',
+        status: 'SUCCESS',
+        num_turns: 0,
+        command: {
+          name: 'usage',
+          data: {
+            denied_actions: ['agent_turn'],
+            groups: [
+              { name: 'Org', description: 'Quota is managed by your workspace admin.', buckets: [] },
+              { name: 'Dup', description: 'Quota is managed by your workspace admin.', buckets: [] },
+            ],
+          },
+        },
+      }),
+    },
+    acp: { exitCode: 1 },
+  })
+  const emptyReport = await quotas.agy(empty.command)
+  assert.equal(emptyReport.ok, true)
+  assert.deepEqual(emptyReport.windows, [])
+  assert.equal(emptyReport.note, 'Quota is managed by your workspace admin. Denied actions: agent_turn.')
+})
+
+test('agy quota skips /credits below 1.5.31, bounds slow /credits via short deadline, and avoids fabricating 100% left on count-only buckets', {
+  timeout: 30_000,
+}, async (t) => {
+  const belowGate = agyRig(t, {
+    version: 'agy 1.5.30',
+    usage: { stdout: agyUsageJson() },
+    credits: {
+      stdout: JSON.stringify({
+        status: 'SUCCESS',
+        num_turns: 1,
+        conversation_id: 'conv-should-never-run',
+      }),
+    },
+    acp: { exitCode: 1 },
+  })
+  const belowReport = await quotas.agy(belowGate.command)
+  assert.equal(belowReport.ok, true)
+  assert.equal(belowReport.credits, undefined)
+  assert.equal(
+    belowGate.launches().some((launch) => launch.args.includes('/credits')),
+    false,
+    'agy < 1.5.31 must never invoke -p /credits',
+  )
+
+  const countOnly = agyRig(t, {
+    version: 'agy 1.5.31',
+    usage: {
+      stdout: JSON.stringify({
+        conversation_id: '',
+        status: 'SUCCESS',
+        num_turns: 0,
+        command: {
+          name: 'usage',
+          data: {
+            groups: [
+              {
+                name: 'Requests',
+                buckets: [
+                  { id: 'count-open', remaining_amount: 15 },
+                  { id: 'count-denied', remaining_amount: 0, denied_actions: ['send_message'] },
+                ],
+              },
+            ],
+          },
+        },
+      }),
+    },
+    acp: { exitCode: 1 },
+  })
+  const countReport = await quotas.agy(countOnly.command)
+  assert.equal(countReport.ok, true)
+  assert.deepEqual(countReport.windows, [
+    { label: 'count-open', remaining: 15 },
+    { label: 'count-denied', remaining: 0, severity: 'limit_reached' },
+  ])
+  const countPairs = new Map(quotaLines([{ agent: 'agy', ...countReport }])[0])
+  assert.equal(countPairs.get('count-open'), '15left')
+  assert.equal(countPairs.get('count-denied'), '0left')
+
+  // Slow /credits must time out on its short optional deadline (~8s) instead of stalling for AGY_PROBE_MS (20s).
+  const slowCredits = agyRig(t, {
+    version: 'agy 1.5.31',
+    usage: { stdout: agyUsageJson() },
+    credits: { delayMs: 25_000, exitCode: 0 },
+    acp: { exitCode: 1 },
+  })
+  const startedAt = performance.now()
+  const slowReport = await quotas.agy(slowCredits.command)
+  const elapsedMs = performance.now() - startedAt
+  assert.equal(slowReport.ok, true)
+  assert.equal(slowReport.credits, undefined)
+  assert.ok(elapsedMs < 14_000, `expected short optional /credits deadline < 14s, took ${Math.round(elapsedMs)}ms`)
+})
+
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
 interface LoggedFrame extends Frame {
@@ -1087,6 +1585,7 @@ function agyRig(
   options: {
     version?: string
     usage?: { stdout?: string; stderr?: string; exitCode?: number }
+    credits?: { stdout?: string; stderr?: string; exitCode?: number; delayMs?: number }
     acp?: { rules: Rule[] } | { exitCode: number }
   },
 ) {
@@ -1102,6 +1601,16 @@ function agyRig(
   }
   const script = join(dir, 'cli.mjs')
   const usage = options.usage ?? {}
+  const credits = options.credits
+  const creditsBranch = credits
+    ? [
+        "} else if (args[0] === '-p' && args[1] === '/credits') {",
+        ...(credits.delayMs ? [`  await new Promise((resolve) => setTimeout(resolve, ${credits.delayMs}))`] : []),
+        ...(credits.stdout !== undefined ? [`  process.stdout.write(${JSON.stringify(credits.stdout)})`] : []),
+        ...(credits.stderr !== undefined ? [`  process.stderr.write(${JSON.stringify(credits.stderr)})`] : []),
+        `  process.exit(${credits.exitCode ?? 0})`,
+      ]
+    : ["} else if (args[0] === '-p' && args[1] === '/credits') {", '  process.exit(1)']
   const acpBranch =
     options.acp && 'rules' in options.acp
       ? [
@@ -1126,6 +1635,7 @@ function agyRig(
       "if (args.includes('--version')) {",
       `  process.stdout.write(${JSON.stringify(`${options.version ?? 'agy 1.5.25'}\n`)})`,
       '  process.exit(0)',
+      ...creditsBranch,
       ...acpBranch,
       '} else {',
       ...(usage.stdout !== undefined ? [`  process.stdout.write(${JSON.stringify(usage.stdout)})`] : []),

@@ -277,6 +277,189 @@ test(
   },
 )
 
+test(
+  'doctor uses fast-path auth for claude, codex, and agy, surfaces planTier/authMethod, and flags expiring or expired logins',
+  opts,
+  (t) => {
+    const soon = new Date(Date.now() + 2 * 24 * 60 * 60 * 1000).toISOString()
+    const expired = new Date(Date.now() - 60 * 60 * 1000).toISOString()
+
+    const fast = rig(t)
+    const fastLog = join(fast.bin, 'fast-auth.jsonl')
+    installOneShotCli(fast.bin, 'codex', 'codex-cli 0.177.3', fastLog, [
+      "if (args[0] === 'login' && args[1] === 'status') { process.stdout.write('Logged in using ChatGPT\\n'); process.exit(0) }",
+      'process.exit(2)',
+    ])
+    installOneShotCli(fast.bin, 'agy', 'agy 1.6.1', fastLog, [
+      "if (args[0] === 'login' && args[1] === '--status') { process.stdout.write('Not signed in\\n'); process.exit(1) }",
+      'process.exit(2)',
+    ])
+    installOneShotCli(fast.bin, 'claude', '2.1.358 (Claude Code)', fastLog, [
+      `if (args[0] === 'auth' && args[1] === 'status') { process.stdout.write(${JSON.stringify(
+        `${JSON.stringify({
+          loggedIn: true,
+          authMethod: 'oauth',
+          planTier: 'max',
+          apiProvider: 'firstParty',
+          loginExpiresAt: soon,
+        })}\n`,
+      )}); process.exit(0) }`,
+      'process.exit(2)',
+    ])
+
+    const run = fast.doctor()
+    assert.equal(run.code, 0, `exit ${run.code}\nstdout:\n${run.stdout}\nstderr:\n${run.stderr}`)
+    const rows = run.out.slice(0, -1).map(fields)
+    const codexSign = rows.find((row) => row.get('check') === 'signin' && row.get('agent') === 'codex')
+    const agySign = rows.find((row) => row.get('check') === 'signin' && row.get('agent') === 'agy')
+    const claudeSign = rows.find((row) => row.get('check') === 'signin' && row.get('agent') === 'claude')
+
+    assert.equal(codexSign?.get('ok'), 'true', run.stdout)
+    assert.equal(value(codexSign, 'authMethod'), 'chatgpt')
+    assert.equal(agySign?.get('ok'), 'false', run.stdout)
+    assert.equal(agySign?.get('kind'), 'auth')
+    assert.equal(claudeSign?.get('ok'), 'true', run.stdout)
+    assert.equal(value(claudeSign, 'authMethod'), 'oauth')
+    assert.equal(value(claudeSign, 'planTier'), 'max')
+    assert.match(value(claudeSign, 'warning'), /expires in/i)
+
+    const invoked = readFileSync(fastLog, 'utf8')
+      .split('\n')
+      .filter(Boolean)
+      .map((line) => JSON.parse(line) as { name: string; args: string[] })
+    assert.equal(
+      invoked.some((entry) => entry.name === 'claude' && entry.args.includes('stream-json')),
+      false,
+      'fast-path claude auth must not launch a full stream-json session',
+    )
+    assert.equal(
+      invoked.some((entry) => entry.name === 'agy' && entry.args[0] === 'acp'),
+      false,
+      'fast-path agy auth must not launch an acp session',
+    )
+
+    const expRig = rig(t)
+    const expLog = join(expRig.bin, 'exp-auth.jsonl')
+    installOneShotCli(expRig.bin, 'claude', '2.1.358 (Claude Code)', expLog, [
+      `if (args[0] === 'auth' && args[1] === 'status') { process.stdout.write(${JSON.stringify(
+        `${JSON.stringify({
+          loggedIn: true,
+          authMethod: 'oauth',
+          planTier: 'pro',
+          apiProvider: 'firstParty',
+          loginExpiresAt: expired,
+        })}\n`,
+      )}); process.exit(0) }`,
+      'process.exit(2)',
+    ])
+    const expRun = expRig.doctor()
+    assert.equal(expRun.code, 0, expRun.stderr)
+    const expClaude = expRun.out
+      .slice(0, -1)
+      .map(fields)
+      .find((row) => row.get('check') === 'signin' && row.get('agent') === 'claude')
+    assert.equal(expClaude?.get('ok'), 'false', expRun.stdout)
+    assert.equal(expClaude?.get('kind'), 'auth')
+    assert.match(value(expClaude, 'problem'), /expired/i)
+  },
+)
+
+test('doctor reports codex windowsSandbox/readiness status on win32 with actionable guidance', {
+  ...opts,
+  skip: process.platform !== 'win32',
+}, (t) => {
+  for (const [status, expectedOk] of [
+    ['ready', 'true'],
+    ['notConfigured', 'false'],
+    ['updateRequired', 'false'],
+  ] as const) {
+    const { doctor, bin } = rig(t)
+    const scriptFile = join(bin, 'script.json')
+    const script = JSON.parse(readFileSync(scriptFile, 'utf8')) as { rules: object[] }
+    script.rules.unshift({
+      on: { method: 'windowsSandbox/readiness' },
+      write: [[{ id: '$id', result: { status } }]],
+    })
+    writeFileSync(scriptFile, JSON.stringify(script))
+
+    const run = doctor()
+    assert.equal(run.code, 0, `${status}: exit ${run.code}\nstdout:\n${run.stdout}\nstderr:\n${run.stderr}`)
+    const sandbox = run.out
+      .slice(0, -1)
+      .map(fields)
+      .find((row) => row.get('check') === 'sandbox' && row.get('agent') === 'codex')
+    assert.ok(sandbox, `${status}: missing sandbox row:\n${run.stdout}`)
+    assert.equal(sandbox.get('ok'), expectedOk, `${status}:\n${run.stdout}`)
+    assert.equal(sandbox.get('status'), status, `${status}:\n${run.stdout}`)
+    if (expectedOk === 'false') {
+      assert.ok(value(sandbox, 'problem').length > 0, `${status}: missing problem`)
+      assert.ok(value(sandbox, 'fix').length > 0, `${status}: missing fix`)
+    }
+  }
+})
+
+test(
+  'doctor gates agy login --status on >= 1.5.28, checks Claude minimum version during fast-path auth, and surfaces writeBoundary',
+  opts,
+  (t) => {
+    // 1. agy 1.5.25 (< 1.5.28) must fall back to ACP handshake without invoking `login --status`.
+    const oldAgy = rig(t)
+    installFakeAgy(oldAgy.bin, '1.5.25')
+    const oldAgyRun = oldAgy.doctor()
+    assert.equal(oldAgyRun.code, 0, oldAgyRun.stderr)
+    const oldRows = oldAgyRun.out.slice(0, -1).map(fields)
+    const oldAgyCli = oldRows.find((row) => row.get('check') === 'cli' && row.get('agent') === 'agy')
+    const oldAgySign = oldRows.find((row) => row.get('check') === 'signin' && row.get('agent') === 'agy')
+    assert.equal(oldAgyCli?.get('ok'), 'true', oldAgyRun.stdout)
+    assert.equal(oldAgyCli?.get('writeBoundary'), 'unrestricted')
+    assert.equal(oldAgySign?.get('ok'), 'true', oldAgyRun.stdout)
+    assert.equal(oldAgySign?.get('probe'), 'handshake')
+    const agyFrames = readFileSync(join(oldAgy.bin, 'agy-log.jsonl'), 'utf8')
+      .split('\n')
+      .filter(Boolean)
+      .map((line) => JSON.parse(line) as { args?: string[] })
+    assert.equal(
+      agyFrames.some((entry) => entry.args?.[0] === 'login'),
+      false,
+      'agy < 1.5.28 must not run agy login --status',
+    )
+
+    // 2. Outdated Claude (< 2.1.220) with passing fast-path auth must fail cli check with upgrade fix,
+    //    while agy 1.5.28 uses fast-path `login --status` (probe=auth).
+    const gated = rig(t)
+    const logFile = join(gated.bin, 'gated-auth.jsonl')
+    installOneShotCli(gated.bin, 'agy', 'agy 1.5.28', logFile, [
+      "if (args[0] === 'login' && args[1] === '--status') { process.stdout.write('Signed in via Google OAuth\\n'); process.exit(0) }",
+      'process.exit(2)',
+    ])
+    installOneShotCli(gated.bin, 'claude', '2.1.200 (Claude Code)', logFile, [
+      `if (args[0] === 'auth' && args[1] === 'status') { process.stdout.write(${JSON.stringify(
+        `${JSON.stringify({ loggedIn: true, authMethod: 'oauth', planTier: 'pro', apiProvider: 'firstParty' })}\n`,
+      )}); process.exit(0) }`,
+      'process.exit(2)',
+    ])
+
+    const gatedRun = gated.doctor()
+    assert.equal(gatedRun.code, 0, gatedRun.stderr)
+    const gatedRows = gatedRun.out.slice(0, -1).map(fields)
+    const codexCli = gatedRows.find((row) => row.get('check') === 'cli' && row.get('agent') === 'codex')
+    const agySign = gatedRows.find((row) => row.get('check') === 'signin' && row.get('agent') === 'agy')
+    const claudeCli = gatedRows.find((row) => row.get('check') === 'cli' && row.get('agent') === 'claude')
+    const claudeSign = gatedRows.find((row) => row.get('check') === 'signin' && row.get('agent') === 'claude')
+
+    assert.equal(codexCli?.get('writeBoundary'), 'workspace-sandbox')
+    assert.equal(agySign?.get('ok'), 'true', gatedRun.stdout)
+    assert.equal(agySign?.get('probe'), 'auth')
+    assert.equal(agySign?.get('authMethod'), 'google_oauth')
+    assert.equal(claudeSign?.get('ok'), 'true', gatedRun.stdout)
+    assert.equal(claudeSign?.get('probe'), 'auth')
+    assert.equal(claudeCli?.get('ok'), 'false', gatedRun.stdout)
+    assert.equal(claudeCli?.get('writeBoundary'), 'auto-mode')
+    assert.match(value(claudeCli, 'problem'), /2\.1\.220/i)
+    assert.match(value(claudeCli, 'fix'), /update/i)
+  },
+)
+
 // ── Helpers ─────────────────────────────────────────────────────────────────
 
 type Row = Map<string, string>
@@ -380,6 +563,45 @@ function fields(text: string | undefined): Row {
 function value(row: Row, name: string): string {
   const raw = row.get(name) ?? assert.fail(`no ${name} in ${[...row].map(([k, v]) => `${k}=${v}`).join(' ')}`)
   return raw.startsWith('"') ? JSON.parse(raw) : raw
+}
+
+function installOneShotCli(bin: string, name: string, version: string, logFile: string, handlerLines: string[]): void {
+  const shQuote = (text: string) => `'${text.replaceAll("'", "'\\''")}'`
+  const script = join(bin, `fake-${name}-fast.mjs`)
+  const shim = [
+    '@ECHO off',
+    'GOTO start',
+    ':find_dp0',
+    'SET dp0=%~dp0',
+    'EXIT /b',
+    ':start',
+    'SETLOCAL',
+    'CALL :find_dp0',
+    '',
+    'IF EXIST "%dp0%\\node.exe" (',
+    '  SET "_prog=%dp0%\\node.exe"',
+    ') ELSE (',
+    '  SET "_prog=node"',
+    '  SET PATHEXT=%PATHEXT:;.JS;=;%',
+    ')',
+    '',
+    `endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\\fake-${name}-fast.mjs" %*`,
+    '',
+  ].join('\r\n')
+  writeFileSync(join(bin, `${name}.cmd`), shim)
+  writeFileSync(
+    script,
+    [
+      "import { appendFileSync } from 'node:fs'",
+      'const args = process.argv.slice(2)',
+      `appendFileSync(${JSON.stringify(logFile)}, JSON.stringify({ name: ${JSON.stringify(name)}, args }) + '\\n')`,
+      `if (args.includes('--version')) { process.stdout.write(${JSON.stringify(`${version}\n`)}); process.exit(0) }`,
+      ...handlerLines,
+      '',
+    ].join('\n'),
+  )
+  writeFileSync(join(bin, name), `#!/bin/sh\nexec ${shQuote(process.execPath)} ${shQuote(script)} "$@"\n`)
+  chmodSync(join(bin, name), 0o755)
 }
 
 function installFakeAgy(bin: string, version: string): void {

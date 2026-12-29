@@ -324,6 +324,8 @@ test(
       .flatMap((event) => (event.type === 'notice' && event.kind === 'warning' ? [event.text] : []))
     assert.equal(warnings.length, 1)
     assert.match(warnings[0] ?? '', /fork/i)
+    assert.equal((warnings[0] ?? '').includes(forked), false, 'fork notice must not leak raw forked nativeId')
+    assert.equal((warnings[0] ?? '').includes(THREAD), false, 'fork notice must not leak raw original nativeId')
 
     assert.deepEqual(await close(), { cleanup: 'confirmed' })
     assert.deepEqual(

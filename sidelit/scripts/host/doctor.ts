@@ -1,9 +1,9 @@
-// Self-check: Node version, each agent CLI and sign-in, network sandbox, sessions folder, and leftover processes.
+// Self-check: Node version, each agent CLI and sign-in, Windows sandbox readiness, network sandbox, sessions folder, and leftover processes.
 import { execFile } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import { dirname, join } from 'node:path'
-import { type AgentError, agents, resolveCommand, type Sink, VERSION } from '../protocol/index.ts'
+import { type AgentError, agents, diagnostics, resolveCommand, type Sink, VERSION } from '../protocol/index.ts'
 import { AGENTS, configPath, loadConfig } from './config.ts'
 import { aliveLeftovers, homeDir, listMetas } from './store.ts'
 
@@ -54,13 +54,21 @@ async function signIn(
     const error = await outcome.promise
     await session.close()
     session = undefined
-    if (!error) return { check: { check: 'signin', agent: name, ok: true }, versionWarning }
+    if (!error) return { check: { check: 'signin', agent: name, ok: true, probe: 'handshake' }, versionWarning }
     const fix =
       error.kind === 'auth'
         ? `Run ${agents[name].command} in a terminal and sign in, then run doctor again.`
         : 'Fix the reported problem, then run doctor again.'
     return {
-      check: { check: 'signin', agent: name, ok: false, kind: error.kind, problem: error.message.split('\n')[0], fix },
+      check: {
+        check: 'signin',
+        agent: name,
+        ok: false,
+        probe: 'handshake',
+        kind: error.kind,
+        problem: error.message.split('\n')[0],
+        fix,
+      },
       versionWarning,
     }
   } finally {
@@ -71,13 +79,61 @@ async function signIn(
   }
 }
 
-async function cli(name: keyof typeof agents): Promise<{ cli: Check; signIn?: Check }> {
+async function cli(name: keyof typeof agents): Promise<{ cli: Check; signIn?: Check; sandbox?: Check }> {
   try {
     const command = resolveCommand(agents[name].command)
-    const [{ check: signInCheck, versionWarning }, ver] = await Promise.all([
-      signIn(name, command),
-      version(command.file, command.args),
-    ])
+    const probe = diagnostics[name]
+    const ver = await version(command.file, command.args)
+    const fast = await probe.auth(command, ver)
+    let signInCheck: Check
+    let versionWarning: string | undefined
+    if (fast.status === 'ok') {
+      signInCheck = {
+        check: 'signin',
+        agent: name,
+        ok: true,
+        probe: 'auth',
+        ...(fast.authMethod && { authMethod: fast.authMethod }),
+        ...(fast.planTier && { planTier: fast.planTier }),
+        ...(fast.loginExpiresAt && { loginExpiresAt: fast.loginExpiresAt }),
+        ...(fast.warning && { warning: fast.warning }),
+      }
+      versionWarning = probe.checkVersion(ver)
+    } else if (fast.status === 'unauthenticated') {
+      signInCheck = {
+        check: 'signin',
+        agent: name,
+        ok: false,
+        probe: 'auth',
+        kind: 'auth',
+        ...(fast.authMethod && { authMethod: fast.authMethod }),
+        ...(fast.planTier && { planTier: fast.planTier }),
+        ...(fast.loginExpiresAt && { loginExpiresAt: fast.loginExpiresAt }),
+        problem: fast.problem ?? `${name} is not signed in.`,
+        fix: fast.fix ?? `Run ${agents[name].command} in a terminal and sign in, then run doctor again.`,
+      }
+      versionWarning = probe.checkVersion(ver)
+    } else {
+      const full = await signIn(name, command)
+      signInCheck = full.check
+      versionWarning = full.versionWarning ?? probe.checkVersion(ver)
+    }
+
+    let sandboxCheck: Check | undefined
+    if (process.platform === 'win32' && 'windowsSandbox' in probe) {
+      const readiness = await probe.windowsSandbox(command)
+      if (readiness) {
+        sandboxCheck = {
+          check: 'sandbox',
+          agent: name,
+          ok: readiness.status === 'ready',
+          status: readiness.status,
+          ...(readiness.problem && { problem: readiness.problem }),
+          ...(readiness.fix && { fix: readiness.fix }),
+        }
+      }
+    }
+
     const cliPath = command.args.at(-1) ?? command.file
     return {
       cli: versionWarning
@@ -87,6 +143,7 @@ async function cli(name: keyof typeof agents): Promise<{ cli: Check; signIn?: Ch
             ok: false,
             path: cliPath,
             version: ver,
+            writeBoundary: probe.writeBoundary,
             problem: versionWarning,
             fix: `Update ${agents[name].command} to a supported version, then run doctor again.`,
           }
@@ -96,8 +153,10 @@ async function cli(name: keyof typeof agents): Promise<{ cli: Check; signIn?: Ch
             ok: true,
             path: cliPath,
             version: ver,
+            writeBoundary: probe.writeBoundary,
           },
       signIn: signInCheck,
+      sandbox: sandboxCheck,
     }
   } catch (error) {
     return {
@@ -186,6 +245,7 @@ export async function checkup(sandboxed: boolean): Promise<Check[]> {
   const results = await Promise.all((AGENTS as (keyof typeof agents)[]).map(cli))
   const clis = results.map((r) => r.cli)
   const signIns = results.flatMap((r) => (r.signIn ? [r.signIn] : []))
+  const sandboxes = results.flatMap((r) => (r.sandbox ? [r.sandbox] : []))
   const network: Check = sandboxed
     ? {
         check: 'network',
@@ -194,5 +254,5 @@ export async function checkup(sandboxed: boolean): Promise<Check[]> {
         fix: 'Run sidelit.mjs outside the sandbox.',
       }
     : { check: 'network', ok: true }
-  return [node, config, ...clis, ...signIns, network, sessionsFolder(), ...leftovers()]
+  return [node, config, ...clis, ...signIns, ...sandboxes, network, sessionsFolder(), ...leftovers()]
 }

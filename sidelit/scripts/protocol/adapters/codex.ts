@@ -606,7 +606,7 @@ function open(command: Command, options: OpenOptions, sink: Sink): Session {
         sink.event({
           type: 'notice',
           kind: 'warning',
-          text: `Original thread was held by another writer; forked to ${nativeId} with full context.`,
+          text: 'Original thread was held by another writer; forked to a new thread with full context.',
         })
       }
     })

@@ -1,19 +1,38 @@
-// Zero-token live quota probes for Codex, Antigravity, and Claude Code through their native CLI protocols.
+// Zero-token live quota probes and fast-path doctor checks for Codex, Antigravity, and Claude Code.
 import { tmpdir } from 'node:os'
 import { openFrames, ProtocolError } from '../frames.ts'
-import { type Fields, fields, list, num, str } from '../json.ts'
+import { type Fields, fields, list, num, object, str } from '../json.ts'
 import { connect } from '../rpc.ts'
 import { type Cli, type Command, startCli } from '../spawn.ts'
-import { type QuotaCredits, type QuotaReport, type QuotaWindow, VERSION } from '../types.ts'
+import {
+  type FastAuthResult,
+  type QuotaCredits,
+  type QuotaReport,
+  type QuotaSpendLimit,
+  type QuotaWindow,
+  type SandboxReadiness,
+  VERSION,
+} from '../types.ts'
 import { claudeEnv, ENTERPRISE_MCP, isClaudeSignedOut } from './claude-auth.ts'
 import { PROBE_ARGS } from './codex.ts'
 
 const PROBE_MS = 15_000
 const AGY_PROBE_MS = 20_000
+const AGY_OPTIONAL_MS = 8_000
 const AGY_VERSION_MS = 5_000
+const FAST_AUTH_MS = 10_000
 const DRAIN_MS = 500
 const MAX_AGY_BYTES = 512 * 1024
+const MAX_AUTH_BYTES = 64 * 1024
+const EPOCH_FLOOR_MS = 86_400_000
+const LOGIN_EXPIRY_WARN_MS = 7 * 24 * 60 * 60 * 1000
+const AGY_ENV: Record<string, string | null> = { AGY_CLI_DISABLE_AUTO_UPDATE: 'true' }
 const AGY_TOO_OLD = 'Update agy to 1.5.22 or later for zero-cost usage checks.'
+const AGY_USAGE_MIN = [1, 5, 22] as const
+const AGY_LOGIN_STATUS_MIN = [1, 5, 28] as const
+// 1.5.31 is the earliest version documenting hardened headless `-p "/credits"` output; older CLIs skip it.
+const AGY_CREDITS_MIN = [1, 5, 31] as const
+const CLAUDE_MIN = [2, 1, 220] as const
 
 async function drainStderr(proc: Cli, error?: Error): Promise<string> {
   if (!(error instanceof ProtocolError)) {
@@ -23,23 +42,113 @@ async function drainStderr(proc: Cli, error?: Error): Promise<string> {
   return proc.stderrTail().trim()
 }
 
+const round2 = (n: number) => Math.round(n * 100) / 100
 const clamp = (n: number) => Math.min(100, Math.max(0, Math.round(n)))
+const clampPrecise = (n: number) => Math.min(100, Math.max(0, Math.round(n * 10) / 10))
 const msg = (e: unknown) => (e instanceof Error ? e.message : String(e))
 
 function isoSeconds(v: unknown): string | undefined {
   const ms = typeof v === 'number' ? v * 1000 : Number.NaN
-  return Number.isFinite(ms) && ms > 0 && ms <= 8.64e15 ? new Date(ms).toISOString() : undefined
+  return Number.isFinite(ms) && ms >= EPOCH_FLOOR_MS && ms <= 8.64e15 ? new Date(ms).toISOString() : undefined
 }
 
 function isoText(v: unknown): string | undefined {
   const ms = Date.parse(str(v))
-  return Number.isFinite(ms) && ms > 0 ? new Date(ms).toISOString() : undefined
+  return Number.isFinite(ms) && ms >= EPOCH_FLOOR_MS ? new Date(ms).toISOString() : undefined
 }
 
-function makeWindow(label: string, used: number, resetsAt?: string): QuotaWindow {
-  const usedPercent = clamp(used)
-  return { label, usedPercent, leftPercent: 100 - usedPercent, ...(resetsAt && { resetsAt }) }
+function stringList(v: unknown): string[] {
+  return list(v)
+    .filter((each): each is string => typeof each === 'string')
+    .map((each) => each.trim())
+    .filter(Boolean)
 }
+
+function makeWindow(
+  label: string,
+  used: number,
+  resetsAt?: string,
+  extra?: { precise?: boolean; scope?: string; severity?: string; active?: true; remaining?: number },
+): QuotaWindow {
+  const usedPercent = extra?.precise ? clampPrecise(used) : clamp(used)
+  const leftPercent = extra?.precise ? Math.round((100 - usedPercent) * 10) / 10 : 100 - usedPercent
+  return {
+    label,
+    usedPercent,
+    leftPercent,
+    ...(resetsAt && { resetsAt }),
+    ...(extra?.scope && { scope: extra.scope }),
+    ...(extra?.severity && { severity: extra.severity }),
+    ...(extra?.active && { active: true }),
+    ...(extra?.remaining !== undefined && { remaining: extra.remaining }),
+  }
+}
+
+async function runOneShot(
+  command: Command,
+  args: string[],
+  timeoutMs: number,
+  maxBytes: number,
+  env?: Record<string, string | null>,
+): Promise<{ timedOut: true } | { timedOut: false; code: number | null; stdout: string; stderr: string }> {
+  let cli: Cli | undefined
+  let settledViaTimeout = false
+  let timer: ReturnType<typeof setTimeout> | undefined
+  let onData: ((chunk: string) => void) | undefined
+  try {
+    const proc = await startCli({ command, args, cwd: tmpdir(), env })
+    cli = proc
+    proc.stdin.end()
+    let stdout = ''
+    onData = (chunk: string) => {
+      if (stdout.length < maxBytes) stdout += chunk.slice(0, maxBytes - stdout.length)
+    }
+    proc.stdout.setEncoding('utf8').on('data', onData)
+    let timedOut = false
+    const normal = proc.exited.then(async ({ code }) => {
+      await proc.drained
+      return { timedOut: false as const, code }
+    })
+    void normal.catch(() => {})
+    const timed = new Promise<{ timedOut: true }>((resolve) => {
+      timer = setTimeout(() => {
+        timedOut = true
+        void proc
+          .close()
+          .catch(() => {})
+          .finally(() => resolve({ timedOut: true }))
+      }, timeoutMs)
+    })
+    const result = await Promise.race([normal, timed])
+    clearTimeout(timer)
+    if (result.timedOut || timedOut) {
+      settledViaTimeout = result.timedOut
+      proc.stdout.destroy()
+      proc.stdin.destroy()
+      return { timedOut: true }
+    }
+    return { timedOut: false, code: result.code, stdout, stderr: proc.stderrTail() }
+  } finally {
+    clearTimeout(timer)
+    if (cli && onData) cli.stdout.off('data', onData)
+    if (!settledViaTimeout) await cli?.close()
+  }
+}
+
+function parseJsonLines(stdout: string): Fields[] {
+  const out: Fields[] = []
+  for (const line of [stdout, ...stdout.split('\n')]) {
+    const trimmed = line.trim()
+    if (!trimmed.startsWith('{')) continue
+    try {
+      const parsed: unknown = JSON.parse(trimmed)
+      if (object(parsed)) out.push(parsed)
+    } catch {}
+  }
+  return out
+}
+
+// ── Codex Quota ──────────────────────────────────────────────────────────────
 
 function codexWindowLabel(mins: unknown, fallback: string): string {
   if (mins === 300) return '5h'
@@ -52,11 +161,131 @@ function codexCredits(raw: unknown): QuotaCredits | undefined {
   if (c.hasCredits !== true && c.unlimited !== true) return undefined
   const balance = num(c.balance)
   return {
-    ...(balance !== undefined && { balance: Math.round(Math.max(0, balance) * 100) / 100 }),
+    ...(balance !== undefined && { balance: round2(Math.max(0, balance)) }),
     ...(c.unlimited === true && { unlimited: true }),
     unit: 'credits',
   }
 }
+
+function codexSpendLimit(individualRaw: unknown, spendControlReached: boolean): QuotaSpendLimit | undefined {
+  const il = fields(individualRaw)
+  const rawLimit = str(il.limit).trim()
+  const unlimitedCap = rawLimit.toLowerCase() === 'unlimited'
+  const limit = unlimitedCap ? undefined : num(il.limit)
+  const used = num(il.used)
+  const remainingPercent = unlimitedCap ? undefined : num(il.remainingPercent)
+  const resetsAt = isoSeconds(il.resetsAt)
+  const hasIndividual = unlimitedCap || limit !== undefined || used !== undefined || resetsAt !== undefined
+  if (!hasIndividual && !spendControlReached) return undefined
+
+  const unitRaw = str(il.unit).toLowerCase()
+  const unit = unitRaw === 'usd' ? 'USD' : 'credits'
+  const usedPercent =
+    remainingPercent !== undefined
+      ? clamp(100 - remainingPercent)
+      : limit !== undefined && limit > 0 && used !== undefined
+        ? clamp((used / limit) * 100)
+        : undefined
+  return {
+    unit,
+    ...(unlimitedCap && { unlimited: true }),
+    ...(used !== undefined && { used: round2(Math.max(0, used)) }),
+    ...(limit !== undefined && { limit: round2(Math.max(0, limit)) }),
+    ...(usedPercent !== undefined && { usedPercent }),
+    ...(spendControlReached && { limitReached: true }),
+    ...(resetsAt && { resetsAt }),
+  }
+}
+
+function codexSnapshotWindows(snap: Fields, prefix: string, scope?: string): QuotaWindow[] {
+  const windows: QuotaWindow[] = []
+  const reached = str(snap.rateLimitReachedType)
+  for (const [key, fallback] of [
+    ['primary', '5h'],
+    ['secondary', '7d'],
+  ] as const) {
+    const w = fields(snap[key])
+    const used = num(w.usedPercent)
+    if (used === undefined) continue
+    const dur = codexWindowLabel(w.windowDurationMins, fallback)
+    const label = prefix ? `${prefix} ${dur}` : dur
+    const severity = reached && used >= 100 ? 'limit_reached' : undefined
+    windows.push(makeWindow(label, used, isoSeconds(w.resetsAt), { scope, severity }))
+  }
+  return windows
+}
+
+function parseCodexRateLimits(raw: unknown, accountPlan?: string, workspace?: string): QuotaReport {
+  const root = fields(raw)
+  const rl = fields(root.rateLimits)
+  const byIdRaw = object(root.rateLimitsByLimitId) ? root.rateLimitsByLimitId : undefined
+  const entries = byIdRaw
+    ? Object.entries(byIdRaw)
+        .filter((pair): pair is [string, Fields] => object(pair[1]))
+        .sort(([a], [b]) => (a === 'codex' ? -1 : b === 'codex' ? 1 : 0))
+    : []
+
+  const rootId = str(rl.limitId) || 'codex'
+  const hasRootBucket = entries.some(
+    ([key, snap]) => key === 'codex' || str(snap.limitId) === 'codex' || (str(snap.limitId) || key) === rootId,
+  )
+
+  const windows: QuotaWindow[] = []
+  let bucketPlan: string | undefined
+  let bucketCredits: QuotaCredits | undefined
+  let individualRaw: unknown = rl.individualLimit
+  let spendControlReached = rl.spendControlReached === true
+  let reachedType = str(rl.rateLimitReachedType)
+
+  // Preserve root primary/secondary quota when rateLimitsByLimitId lists only supplemental buckets.
+  if (!hasRootBucket) windows.push(...codexSnapshotWindows(rl, ''))
+
+  if (entries.length > 0) {
+    for (const [key, snap] of entries) {
+      const bucketId = str(snap.limitId) || key
+      const isDefault =
+        bucketId === 'codex' ||
+        (hasRootBucket && entries.length === 1 && !str(snap.limitName) && !str(snap.normalModelSlug))
+      const prefix = isDefault ? '' : str(snap.limitName) || str(snap.normalModelSlug) || bucketId
+      windows.push(...codexSnapshotWindows(snap, prefix, isDefault ? undefined : bucketId))
+      bucketPlan ??= str(snap.planType) || undefined
+      bucketCredits ??= codexCredits(snap.credits)
+      if (!object(individualRaw) && object(snap.individualLimit)) individualRaw = snap.individualLimit
+      if (snap.spendControlReached === true) spendControlReached = true
+      if (!reachedType) reachedType = str(snap.rateLimitReachedType)
+    }
+  }
+  if (!windows.length) windows.push(...codexSnapshotWindows(rl, ''))
+
+  const plan = str(rl.planType) || bucketPlan || accountPlan || undefined
+  const credits = codexCredits(rl.credits) ?? bucketCredits
+  const spendLimit = codexSpendLimit(individualRaw, spendControlReached)
+
+  const notes: string[] = []
+  if (root.ordinaryUsageAllowed === false) {
+    if (reachedType.includes('credits_depleted')) notes.push('Workspace credits depleted (ordinary usage paused).')
+    else if (reachedType.includes('usage_limit_reached'))
+      notes.push('Workspace usage limit reached (ordinary usage paused).')
+    else notes.push('Ordinary included usage is paused.')
+  }
+  if (spendControlReached) notes.push('Spend control limit reached.')
+  if (!windows.length && !credits && !spendLimit && !notes.length) notes.push('No quota windows reported.')
+
+  return {
+    ok: true,
+    ...(plan && { plan }),
+    ...(workspace && { workspace }),
+    windows,
+    ...(credits && { credits }),
+    ...(spendLimit && { spendLimit }),
+    ...(notes.length && { note: notes.join(' ') }),
+  }
+}
+
+const LEGACY_CODEX_API_KEY_ERR =
+  /\bapi[- ]key\b.*(?:\brequires\b.*chatgpt|\bnot (?:available|supported)\b|\bno (?:subscription|rate[- ]?limit))|rate[- ]?limits?.*not available.*api[- ]key/i
+const AUTH_FAILURE_ERR =
+  /invalid|incorrect|expired|revoked|missing|unauthorized|unauthenticated|sign[- ]?in|log[- ]?in|401|403/i
 
 export async function codexQuota(command: Command): Promise<QuotaReport> {
   let cli: Cli | undefined
@@ -89,53 +318,74 @@ export async function codexQuota(command: Command): Promise<QuotaReport> {
           })
         },
       })
-      const call = (method: string, params: unknown, onOk: (value: unknown) => void) =>
+      const call = (
+        method: string,
+        params: unknown,
+        onOk: (value: unknown) => void,
+        onErr?: (code: number, detail: string) => void,
+      ) =>
         peer.request(method, params, {
           onReply(reply) {
             if ('error' in reply) {
               const detail = reply.error.message || 'Codex RPC error.'
-              if (
-                method === 'account/rateLimits/read' &&
-                /\bapi[- ]key\b.*(?:\brequires\b.*chatgpt|\bnot (?:available|supported)\b|\bno (?:subscription|rate[- ]?limit))|rate[- ]?limits?.*not available.*api[- ]key/i.test(
-                  detail,
-                ) &&
-                !/invalid|incorrect|expired|revoked|missing|unauthorized|unauthenticated|sign[- ]?in|log[- ]?in|401|403/i.test(
-                  detail,
-                )
-              )
-                return finish({ ok: true, plan: 'api_key', note: 'API key billing (no subscription windows).' })
+              if (onErr) return onErr(reply.error.code, detail)
               return finish({ ok: false, error: detail })
             }
             onOk(reply.result)
           },
         })
+      const readRateLimits = (legacyFallback: boolean, accountPlan?: string, workspace?: string) => {
+        call(
+          'account/rateLimits/read',
+          {},
+          (raw) => finish(parseCodexRateLimits(raw, accountPlan, workspace)),
+          (_code, detail) => {
+            if (legacyFallback && LEGACY_CODEX_API_KEY_ERR.test(detail) && !AUTH_FAILURE_ERR.test(detail))
+              return finish({ ok: true, plan: 'api_key', note: 'API key billing (no subscription windows).' })
+            return finish({ ok: false, error: detail })
+          },
+        )
+      }
       call(
         'initialize',
         { clientInfo: { name: 'sidelit_quota', version: VERSION }, capabilities: { experimentalApi: true } },
         () => {
           peer.notify('initialized')
-          call('account/rateLimits/read', {}, (raw) => {
-            const rl = fields(fields(raw).rateLimits)
-            const windows: QuotaWindow[] = []
-            for (const [key, fallback] of [
-              ['primary', '5h'],
-              ['secondary', '7d'],
-            ] as const) {
-              const w = fields(rl[key])
-              const used = num(w.usedPercent)
-              if (used !== undefined)
-                windows.push(makeWindow(codexWindowLabel(w.windowDurationMins, fallback), used, isoSeconds(w.resetsAt)))
-            }
-            const plan = str(rl.planType) || undefined
-            const credits = codexCredits(rl.credits)
-            finish({
-              ok: true,
-              ...(plan && { plan }),
-              windows,
-              ...(credits && { credits }),
-              ...(!windows.length && !credits && { note: 'No quota windows reported.' }),
-            })
-          })
+          call(
+            'account/read',
+            { refreshToken: false },
+            (rawAccount) => {
+              const res = fields(rawAccount)
+              const acct = object(res.account) ? res.account : null
+              if (!acct) {
+                if (res.requiresOpenaiAuth === true)
+                  return finish({
+                    ok: false,
+                    error: 'Codex is not signed in. Run codex login in a terminal and sign in.',
+                  })
+                return readRateLimits(false)
+              }
+              const kind = str(acct.type)
+              if (kind === 'apiKey')
+                return finish({ ok: true, plan: 'api_key', note: 'API key billing (no subscription windows).' })
+              if (kind === 'amazonBedrock')
+                return finish({
+                  ok: true,
+                  plan: 'amazon_bedrock',
+                  note: 'Amazon Bedrock billing (no subscription windows).',
+                })
+              if (kind === 'gcp')
+                return finish({ ok: true, plan: 'gcp', note: 'GCP billing (no subscription windows).' })
+              const accountPlan = kind === 'chatgpt' ? str(acct.planType) || undefined : undefined
+              const workspace = kind === 'chatgpt' ? str(acct.workspaceName) || undefined : undefined
+              readRateLimits(false, accountPlan, workspace)
+            },
+            (code, detail) => {
+              // Older Codex CLIs lack account/read; fall back to account/rateLimits/read directly.
+              if (code === -32601) return readRateLimits(true)
+              return finish({ ok: false, error: detail })
+            },
+          )
         },
       )
     })
@@ -146,15 +396,103 @@ export async function codexQuota(command: Command): Promise<QuotaReport> {
   }
 }
 
+// ── Claude Quota ─────────────────────────────────────────────────────────────
+
+function parseMoney(raw: unknown): { amount: number; currency?: string } | undefined {
+  const m = fields(raw)
+  const minor = num(m.amount_minor)
+  if (minor === undefined) return undefined
+  const exp = num(m.exponent) ?? 2
+  return { amount: round2(minor / 10 ** exp), currency: str(m.currency) || undefined }
+}
+
 function claudeCredits(rl: Fields): QuotaCredits | undefined {
   const spend = fields(rl.spend)
   const extra = fields(rl.extra_usage)
   if (spend.enabled !== true && extra.is_enabled !== true) return undefined
-  const bal = fields(spend.balance)
-  const minor = num(bal.amount_minor)
-  const exp = num(bal.exponent) ?? 2
-  const balance = minor !== undefined ? Math.round((minor / 10 ** exp) * 100) / 100 : undefined
-  return { ...(balance !== undefined && { balance }), unit: str(bal.currency) || str(extra.currency) || 'credits' }
+
+  const spendBal = parseMoney(spend.balance)
+  const spendLimit = parseMoney(spend.limit) ?? parseMoney(spend.cap)
+  const spendUsed = parseMoney(spend.used)
+
+  const extraExp = num(extra.decimal_places) ?? 2
+  const scaleExtra = (v: unknown) => {
+    const n = num(v)
+    return n !== undefined ? round2(n / 10 ** extraExp) : undefined
+  }
+  const extraLimit = scaleExtra(extra.monthly_limit)
+  const extraUsed = scaleExtra(extra.used_credits)
+  const extraUtil = num(extra.utilization)
+
+  const limit = spendLimit?.amount ?? extraLimit
+  const used = extraUsed ?? (spendUsed && (limit !== undefined || spendUsed.amount > 0) ? spendUsed.amount : undefined)
+  const usedPercent =
+    extraUtil !== undefined
+      ? clamp(extraUtil)
+      : limit !== undefined && limit > 0 && used !== undefined
+        ? clamp((used / limit) * 100)
+        : spend.enabled === true && num(spend.percent) !== undefined && (limit !== undefined || (used ?? 0) > 0)
+          ? clamp(num(spend.percent) as number)
+          : undefined
+  const limitReached = extra.spend_limit_reached === true || str(spend.severity) === 'limit_reached'
+  const unit = spendBal?.currency || spendLimit?.currency || spendUsed?.currency || str(extra.currency) || 'credits'
+
+  return {
+    ...(spendBal !== undefined && { balance: spendBal.amount }),
+    ...(used !== undefined && { used }),
+    ...(limit !== undefined && { limit }),
+    ...(usedPercent !== undefined && { usedPercent }),
+    ...(limitReached && { limitReached: true }),
+    unit,
+  }
+}
+
+function claudeLimitLabel(entry: Fields): string {
+  const kind = str(entry.kind)
+  const group = str(entry.group)
+  const scope = str(entry.scope)
+  if (kind === 'session' && !scope) return '5h'
+  if (kind === 'weekly_all' && !scope) return '7d'
+  if (scope) {
+    if (group === 'weekly' || kind.startsWith('weekly')) return `7d_${scope}`
+    if (group === 'session' || kind.startsWith('session')) return `5h_${scope}`
+    return scope
+  }
+  if (kind.startsWith('weekly_')) return `7d_${kind.slice('weekly_'.length)}`
+  if (kind.startsWith('session_')) return `5h_${kind.slice('session_'.length)}`
+  return str(entry.label) || str(entry.name) || kind || group
+}
+
+function claudeWindows(rl: Fields): QuotaWindow[] {
+  const canonical: QuotaWindow[] = []
+  for (const entry of list(rl.limits).map(fields)) {
+    const precise = num(entry.percent_precise)
+    const used = precise ?? num(entry.percent)
+    const label = claudeLimitLabel(entry)
+    if (!label || used === undefined) continue
+    canonical.push(
+      makeWindow(label, used, isoText(entry.resets_at), {
+        precise: precise !== undefined,
+        scope: str(entry.scope) || undefined,
+        severity: str(entry.severity) || undefined,
+        active: entry.is_active === true ? true : undefined,
+      }),
+    )
+  }
+  if (canonical.length) return canonical
+
+  const legacy: QuotaWindow[] = []
+  for (const [key, label] of [
+    ['five_hour', '5h'],
+    ['seven_day', '7d'],
+  ] as const) {
+    const w = fields(rl[key])
+    const precise = num(w.utilization_precise)
+    const used = precise ?? num(w.utilization)
+    if (used !== undefined)
+      legacy.push(makeWindow(label, used, isoText(w.resets_at), { precise: precise !== undefined }))
+  }
+  return legacy
 }
 
 async function runClaudeQuota(command: Command, enterprise: boolean): Promise<QuotaReport | 'relaunch'> {
@@ -210,22 +548,19 @@ async function runClaudeQuota(command: Command, enterprise: boolean): Promise<Qu
             if (reply.rate_limits_available === false)
               return stop({ ok: true, ...(plan && { plan }), note: 'No subscription rate limits reported.' })
             const rl = fields(reply.rate_limits)
-            const windows: QuotaWindow[] = []
-            for (const [key, label] of [
-              ['five_hour', '5h'],
-              ['seven_day', '7d'],
-            ] as const) {
-              const w = fields(rl[key])
-              const used = num(w.utilization)
-              if (used !== undefined) windows.push(makeWindow(label, used, isoText(w.resets_at)))
-            }
+            const windows = claudeWindows(rl)
             const credits = claudeCredits(rl)
+            const note = credits?.limitReached
+              ? 'Extra usage spend limit reached.'
+              : !windows.length && !credits
+                ? 'No quota windows reported.'
+                : undefined
             return stop({
               ok: true,
               ...(plan && { plan }),
               windows,
               ...(credits && { credits }),
-              ...(!windows.length && !credits && { note: 'No quota windows reported.' }),
+              ...(note && { note }),
             })
           }
           return true
@@ -258,122 +593,170 @@ export async function claudeQuota(command: Command): Promise<QuotaReport> {
   return retry === 'relaunch' ? { ok: false, error: ENTERPRISE_MCP } : retry
 }
 
-function parseAgyUsage(stdout: string): QuotaReport | null {
-  for (const line of [stdout, ...stdout.split('\n')]) {
-    const trimmed = line.trim()
-    if (!trimmed.startsWith('{')) continue
-    let raw: unknown
-    try {
-      raw = JSON.parse(trimmed)
-    } catch {
-      continue
+// ── Antigravity Quota & Credits ──────────────────────────────────────────────
+
+function emptyQuotaNote(groups: Fields[], data: Fields): string | undefined {
+  const seen = new Set<string>()
+  const descriptions: string[] = []
+  for (const group of groups) {
+    const desc = str(group.description).trim()
+    if (desc && !seen.has(desc)) {
+      seen.add(desc)
+      descriptions.push(desc)
     }
-    const env = fields(raw)
+  }
+  const combined = descriptions.join(' · ') || str(data.description).trim()
+  if (!combined) return undefined
+  return combined.length > 240 ? `${combined.slice(0, 237)}...` : combined
+}
+
+function parseAgyUsage(stdout: string): { report: QuotaReport; explicitNote?: boolean } | null {
+  for (const env of parseJsonLines(stdout)) {
     if (str(env.status) === 'ERROR')
-      return { ok: false, error: str(env.error) || str(fields(env.error).message) || 'agy usage failed.' }
-    if (num(env.num_turns) || str(env.conversation_id)) return { ok: false, error: AGY_TOO_OLD }
+      return {
+        report: { ok: false, error: str(env.error) || str(fields(env.error).message) || 'agy usage failed.' },
+      }
+    if (num(env.num_turns) || str(env.conversation_id)) return { report: { ok: false, error: AGY_TOO_OLD } }
     const command = fields(env.command)
     if (str(env.status) !== 'SUCCESS' || str(command.name) !== 'usage') continue
+
+    const data = fields(command.data)
+    const groups = list(data.groups).map(fields)
     const windows: QuotaWindow[] = []
-    for (const group of list(fields(command.data).groups).map(fields)) {
+    const topDenied = new Set<string>(stringList(data.denied_actions))
+
+    for (const group of groups) {
+      for (const action of stringList(group.denied_actions)) topDenied.add(action)
       for (const bucket of list(group.buckets).map(fields)) {
         if (bucket.disabled === true) continue
-        const left = num(bucket.remaining_fraction)
         const label = str(bucket.id) || str(bucket.name) || str(group.name)
-        if (!label || left === undefined) continue
-        windows.push(makeWindow(label, (1 - left) * 100, isoText(bucket.reset_time)))
+        if (!label) continue
+        const leftFrac = num(bucket.remaining_fraction)
+        const remAmount = num(bucket.remaining_amount)
+        const totalAmount = num(bucket.total_amount) ?? num(bucket.limit_amount) ?? num(bucket.max_amount)
+        const bucketDenied = stringList(bucket.denied_actions)
+        const severity = bucketDenied.length > 0 ? 'limit_reached' : undefined
+        const resetsAt = isoText(bucket.reset_time)
+
+        if (leftFrac !== undefined) {
+          windows.push(
+            makeWindow(label, (1 - leftFrac) * 100, resetsAt, {
+              severity,
+              ...(remAmount !== undefined && remAmount >= 0 && { remaining: remAmount }),
+            }),
+          )
+        } else if (remAmount !== undefined && remAmount >= 0) {
+          if (totalAmount !== undefined && totalAmount > 0) {
+            windows.push(
+              makeWindow(label, (1 - remAmount / totalAmount) * 100, resetsAt, { severity, remaining: remAmount }),
+            )
+          } else {
+            // Without a total denominator, report the raw remaining count instead of fabricating 100% left.
+            windows.push({
+              label,
+              remaining: remAmount,
+              ...(resetsAt && { resetsAt }),
+              ...(severity && { severity }),
+            })
+          }
+        } else if (bucketDenied.length > 0) {
+          windows.push(makeWindow(label, 100, resetsAt, { severity }))
+        }
       }
     }
-    return { ok: true, windows, ...(!windows.length && { note: 'No quota windows reported.' }) }
+
+    const notes: string[] = []
+    if (!windows.length) {
+      const emptyNote = emptyQuotaNote(groups, data)
+      if (emptyNote) notes.push(emptyNote)
+    }
+    if (topDenied.size > 0) notes.push(`Denied actions: ${[...topDenied].join(', ')}.`)
+
+    const note = notes.length ? notes.join(' ') : undefined
+    return {
+      report: { ok: true, windows, ...(note && { note }) },
+      explicitNote: note !== undefined,
+    }
   }
   return null
 }
 
-function supportsAgyUsage(stdout: string): boolean {
-  const match = /^(?:agy(?:\s+cli)?\s+)?v?(\d+)\.(\d+)\.(\d+)(-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/i.exec(
-    stdout.trim(),
-  )
-  if (!match) return false
-  const [major, minor, patch] = [Number(match[1]), Number(match[2]), Number(match[3])]
-  return major > 1 || (major === 1 && (minor > 5 || (minor === 5 && (patch > 22 || (patch === 22 && !match[4])))))
+type AgyCreditsResult = { ok: true; credits?: QuotaCredits } | { ok: false; error: string }
+
+function parseAgyCredits(stdout: string): AgyCreditsResult {
+  for (const env of parseJsonLines(stdout)) {
+    if (num(env.num_turns) || str(env.conversation_id))
+      return { ok: false, error: 'agy /credits ran a model turn instead of a zero-token command.' }
+    if (str(env.status) !== 'SUCCESS') continue
+    const command = fields(env.command)
+    if (str(command.name) !== 'credits') continue
+    const remaining = num(fields(command.data).remaining_credits)
+    if (remaining === undefined || remaining < 0) continue
+    return { ok: true, credits: { balance: round2(remaining), unit: 'credits' } }
+  }
+  return { ok: true }
 }
 
-async function runAgyCommand(
-  command: Command,
-  args: string[],
-  timeoutMs: number,
-  maxBytes: number,
-): Promise<{ timedOut: true } | { timedOut: false; code: number | null; stdout: string; stderr: string }> {
-  let cli: Cli | undefined
-  let settledViaTimeout = false
-  let timer: ReturnType<typeof setTimeout> | undefined
-  let onData: ((chunk: string) => void) | undefined
+async function agyCredits(command: Command): Promise<AgyCreditsResult> {
   try {
-    const proc = await startCli({
+    const res = await runOneShot(
       command,
-      args,
-      cwd: tmpdir(),
-      env: { AGY_CLI_DISABLE_AUTO_UPDATE: 'true' },
-    })
-    cli = proc
-    proc.stdin.end()
-    let stdout = ''
-    onData = (chunk: string) => {
-      if (stdout.length < maxBytes) stdout += chunk.slice(0, maxBytes - stdout.length)
-    }
-    proc.stdout.setEncoding('utf8').on('data', onData)
-    let timedOut = false
-    const normal = proc.exited.then(async ({ code }) => {
-      await proc.drained
-      return { timedOut: false as const, code }
-    })
-    void normal.catch(() => {})
-    const timed = new Promise<{ timedOut: true }>((resolve) => {
-      timer = setTimeout(() => {
-        timedOut = true
-        void proc
-          .close()
-          .catch(() => {})
-          .finally(() => resolve({ timedOut: true }))
-      }, timeoutMs)
-    })
-    const result = await Promise.race([normal, timed])
-    clearTimeout(timer)
-    if (result.timedOut || timedOut) {
-      settledViaTimeout = result.timedOut
-      proc.stdout.destroy()
-      proc.stdin.destroy()
-      return { timedOut: true }
-    }
-    return { timedOut: false, code: result.code, stdout, stderr: proc.stderrTail() }
-  } finally {
-    clearTimeout(timer)
-    if (cli && onData) cli.stdout.off('data', onData)
-    if (!settledViaTimeout) await cli?.close()
+      ['-p', '/credits', '--output-format', 'json'],
+      AGY_OPTIONAL_MS,
+      MAX_AGY_BYTES,
+      AGY_ENV,
+    )
+    if (res.timedOut || res.code !== 0) return { ok: true }
+    return parseAgyCredits(res.stdout)
+  } catch {
+    return { ok: true }
   }
 }
 
-async function checkAgyVersion(command: Command): Promise<QuotaReport | undefined> {
+type ParsedVersion = { version: [number, number, number]; prerelease: boolean }
+
+function parseAgySemver(stdout: string): ParsedVersion | null {
+  const match = /^(?:agy(?:\s+cli)?\s+)?v?(\d+)\.(\d+)\.(\d+)(-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/i.exec(
+    stdout.trim(),
+  )
+  if (!match) return null
+  return { version: [Number(match[1]), Number(match[2]), Number(match[3])], prerelease: Boolean(match[4]) }
+}
+
+function versionAtLeast(parsed: ParsedVersion | null, min: readonly [number, number, number]): boolean {
+  if (!parsed) return false
+  const [major, minor, patch] = parsed.version
+  const [reqMajor, reqMinor, reqPatch] = min
+  if (major !== reqMajor) return major > reqMajor
+  if (minor !== reqMinor) return minor > reqMinor
+  if (patch !== reqPatch) return patch > reqPatch
+  return !parsed.prerelease
+}
+
+async function checkAgyVersion(command: Command): Promise<{ error: QuotaReport } | { parsed: ParsedVersion }> {
   try {
-    const res = await runAgyCommand(command, ['--version'], AGY_VERSION_MS, 4096)
-    if (res.timedOut) return { ok: false, error: 'Timed out checking agy --version.' }
+    const res = await runOneShot(command, ['--version'], AGY_VERSION_MS, 4096, AGY_ENV)
+    if (res.timedOut) return { error: { ok: false, error: 'Timed out checking agy --version.' } }
     if (res.code !== 0) {
       return {
-        ok: false,
-        error: res.stderr.trim() || res.stdout.trim() || `agy --version exited with code ${res.code ?? 'null'}.`,
+        error: {
+          ok: false,
+          error: res.stderr.trim() || res.stdout.trim() || `agy --version exited with code ${res.code ?? 'null'}.`,
+        },
       }
     }
-    if (!supportsAgyUsage(res.stdout)) return { ok: false, error: AGY_TOO_OLD }
-    return undefined
+    const parsed = parseAgySemver(res.stdout)
+    if (!parsed || !versionAtLeast(parsed, AGY_USAGE_MIN)) return { error: { ok: false, error: AGY_TOO_OLD } }
+    return { parsed }
   } catch (error) {
-    return { ok: false, error: msg(error) }
+    return { error: { ok: false, error: msg(error) } }
   }
 }
 
 async function agyPlan(command: Command): Promise<string | undefined> {
   let cli: Cli | undefined
   try {
-    const env: Record<string, string | null> = { AGY_CLI_DISABLE_AUTO_UPDATE: 'true' }
+    const env: Record<string, string | null> = { ...AGY_ENV }
     for (const key of Object.keys(process.env)) if (/^AGY_ACP_/i.test(key)) env[key] = null
     const proc = await startCli({ command, args: ['acp'], cwd: tmpdir(), env })
     cli = proc
@@ -386,7 +769,7 @@ async function agyPlan(command: Command): Promise<string | undefined> {
         peer.close()
         resolve(plan)
       }
-      const timer = setTimeout(() => finish(), AGY_PROBE_MS)
+      const timer = setTimeout(() => finish(), AGY_OPTIONAL_MS)
       const peer = connect({
         input: proc.stdout,
         output: proc.stdin,
@@ -422,23 +805,256 @@ async function agyPlan(command: Command): Promise<string | undefined> {
 }
 
 export async function agyQuota(command: Command): Promise<QuotaReport> {
-  const versionError = await checkAgyVersion(command)
-  if (versionError) return versionError
+  const checked = await checkAgyVersion(command)
+  if ('error' in checked) return checked.error
   try {
-    const [res, plan] = await Promise.all([
-      runAgyCommand(command, ['usage', '--output-format', 'json'], AGY_PROBE_MS, MAX_AGY_BYTES),
+    const [res, plan, creditsRes] = await Promise.all([
+      runOneShot(command, ['usage', '--output-format', 'json'], AGY_PROBE_MS, MAX_AGY_BYTES, AGY_ENV),
       agyPlan(command),
+      versionAtLeast(checked.parsed, AGY_CREDITS_MIN)
+        ? agyCredits(command)
+        : Promise.resolve<AgyCreditsResult>({ ok: true }),
     ])
     if (res.timedOut) return { ok: false, error: 'Timed out reading agy quota.' }
     const parsed = parseAgyUsage(res.stdout)
     const detail = res.stderr.trim().split('\n').at(-1)
     if (res.code !== 0)
-      return parsed && !parsed.ok
-        ? parsed
+      return parsed && !parsed.report.ok
+        ? parsed.report
         : { ok: false, error: detail || `agy usage exited with code ${res.code ?? 'unknown'}.` }
-    if (parsed) return parsed.ok && plan ? { ...parsed, plan } : parsed
-    return { ok: false, error: detail || `agy usage exited with code ${res.code ?? 'unknown'}.` }
+    if (!parsed) return { ok: false, error: detail || `agy usage exited with code ${res.code ?? 'unknown'}.` }
+    if (!parsed.report.ok) return parsed.report
+    if (!creditsRes.ok) return { ok: false, error: creditsRes.error }
+    const report: QuotaReport = {
+      ...parsed.report,
+      ...(plan && { plan }),
+      ...(creditsRes.credits && { credits: creditsRes.credits }),
+    }
+    if (!report.windows?.length && !report.credits && !parsed.explicitNote) report.note = 'No quota windows reported.'
+    return report
   } catch (error) {
     return { ok: false, error: msg(error) }
   }
+}
+
+// ── Fast-Path Doctor Probes (Q4) ─────────────────────────────────────────────
+
+function parseSemver(text: string): [number, number, number] | undefined {
+  const m = /(?:^|\s|\/)v?(\d+)\.(\d+)\.(\d+)/.exec(text.trim())
+  return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : undefined
+}
+
+async function codexWindowsSandbox(command: Command): Promise<SandboxReadiness | null> {
+  if (process.platform !== 'win32') return null
+  let cli: Cli | undefined
+  try {
+    const proc = await startCli({ command, args: PROBE_ARGS, cwd: tmpdir() })
+    cli = proc
+    return await new Promise<SandboxReadiness | null>((resolve) => {
+      let done = false
+      const finish = (res: SandboxReadiness | null) => {
+        if (done) return
+        done = true
+        clearTimeout(timer)
+        peer.close()
+        resolve(res)
+      }
+      const timer = setTimeout(() => finish(null), FAST_AUTH_MS)
+      const peer = connect({
+        input: proc.stdout,
+        output: proc.stdin,
+        jsonrpc: false,
+        maxFrameBytes: 16 * 1024 * 1024,
+        onNotification: () => {},
+        onRequest: (id) => peer.fail(id, { code: -32000, message: 'Unsupported during doctor probe.' }),
+        onClose: () => finish(null),
+      })
+      void (async () => {
+        try {
+          await peer.call('initialize', {
+            clientInfo: { name: 'sidelit_doctor', version: VERSION },
+            capabilities: { experimentalApi: true },
+          })
+          peer.notify('initialized')
+          const raw = fields(await peer.call('windowsSandbox/readiness', undefined))
+          const status = str(raw.status)
+          if (status === 'ready') return finish({ status: 'ready' })
+          if (status === 'notConfigured') {
+            return finish({
+              status: 'notConfigured',
+              problem: 'Codex Windows sandbox is not configured; write-mode turns require it.',
+              fix: 'Set [windows] sandbox = "unelevated" (or "elevated") in ~/.codex/config.toml, then run doctor again.',
+            })
+          }
+          if (status === 'updateRequired') {
+            return finish({
+              status: 'updateRequired',
+              problem: 'Codex Windows sandbox requires an update before write-mode turns can run.',
+              fix: 'Update Codex CLI and refresh the Windows sandbox configuration, then run doctor again.',
+            })
+          }
+          finish(null)
+        } catch {
+          finish(null)
+        }
+      })()
+    })
+  } catch {
+    return null
+  } finally {
+    await cli?.close()
+  }
+}
+
+export const codexDoctor = {
+  writeBoundary: 'workspace-sandbox' as const,
+  async auth(command: Command, _ver?: string): Promise<FastAuthResult> {
+    try {
+      const res = await runOneShot(command, ['login', 'status'], FAST_AUTH_MS, MAX_AUTH_BYTES)
+      if (res.timedOut) return { status: 'fallback' }
+      const text = [res.stdout, res.stderr].join('\n').trim()
+      if (!text) return { status: 'fallback' }
+      if (/\bnot logged in\b/i.test(text)) {
+        return {
+          status: 'unauthenticated',
+          problem: 'Codex is not signed in.',
+          fix: 'Run codex login in a terminal and sign in, then run doctor again.',
+        }
+      }
+      if (res.code === 0 && /\blogged in\b/i.test(text)) {
+        const authMethod = /chatgpt/i.test(text)
+          ? 'chatgpt'
+          : /api[- ]?key/i.test(text)
+            ? 'api_key'
+            : /bedrock/i.test(text)
+              ? 'amazon_bedrock'
+              : /\bgcp\b|google/i.test(text)
+                ? 'gcp'
+                : 'authenticated'
+        return { status: 'ok', authMethod }
+      }
+      return { status: 'fallback' }
+    } catch {
+      return { status: 'fallback' }
+    }
+  },
+  checkVersion(ver: string): string | undefined {
+    const parsed = parseSemver(ver)
+    if (!parsed) return undefined
+    const [major, minor] = parsed
+    return major === 0 && minor < 148 ? 'Update Codex CLI to version 0.148 or later.' : undefined
+  },
+  windowsSandbox: codexWindowsSandbox,
+}
+
+export const agyDoctor = {
+  writeBoundary: 'unrestricted' as const,
+  async auth(command: Command, ver?: string): Promise<FastAuthResult> {
+    if (!versionAtLeast(parseAgySemver(ver ?? ''), AGY_LOGIN_STATUS_MIN)) return { status: 'fallback' }
+    try {
+      const res = await runOneShot(command, ['login', '--status'], FAST_AUTH_MS, MAX_AUTH_BYTES, AGY_ENV)
+      if (res.timedOut) return { status: 'fallback' }
+      const text = [res.stdout, res.stderr].join('\n').trim()
+      if (!text) return { status: 'fallback' }
+      if (/\bnot (?:signed|logged) in\b/i.test(text)) {
+        return {
+          status: 'unauthenticated',
+          problem: 'Antigravity is not signed in.',
+          fix: 'Run agy login in a terminal and sign in, then run doctor again.',
+        }
+      }
+      if (res.code === 0 && /\b(?:signed|logged) in\b/i.test(text)) {
+        const authMethod = /google\s+oauth/i.test(text)
+          ? 'google_oauth'
+          : /api[-_ ]?key/i.test(text)
+            ? 'api_key'
+            : /oauth/i.test(text)
+              ? 'oauth'
+              : 'authenticated'
+        return { status: 'ok', authMethod }
+      }
+      return { status: 'fallback' }
+    } catch {
+      return { status: 'fallback' }
+    }
+  },
+  checkVersion(ver: string): string | undefined {
+    const parsed = parseSemver(ver)
+    if (!parsed) return undefined
+    const [major, minor, patch] = parsed
+    if (major < 1 || (major === 1 && (minor < 5 || (minor === 5 && patch < 15))))
+      return `agy ${major}.${minor}.${patch} predates 1.5.15. Update agy for reliable ACP session support.`
+    return undefined
+  },
+}
+
+export const claudeDoctor = {
+  writeBoundary: 'auto-mode' as const,
+  async auth(command: Command, _ver?: string): Promise<FastAuthResult> {
+    try {
+      const res = await runOneShot(command, ['auth', 'status', '--json'], FAST_AUTH_MS, MAX_AUTH_BYTES, claudeEnv())
+      if (res.timedOut) return { status: 'fallback' }
+      const data = parseJsonLines(res.stdout).find((entry) => typeof entry.loggedIn === 'boolean')
+      if (!data) return { status: 'fallback' }
+      const authMethod = str(data.authMethod) || undefined
+      const planTier = str(data.planTier) || str(data.subscriptionType) || undefined
+      const loginExpiresAt = isoText(data.loginExpiresAt)
+      if (data.loggedIn === true) {
+        if (res.code !== 0) return { status: 'fallback' }
+        if (loginExpiresAt) {
+          const remainingMs = Date.parse(loginExpiresAt) - Date.now()
+          if (remainingMs <= 0) {
+            return {
+              status: 'unauthenticated',
+              ...(authMethod && { authMethod }),
+              ...(planTier && { planTier }),
+              loginExpiresAt,
+              problem: 'Claude Code login has expired.',
+              fix: 'Run claude in a terminal and sign in again, then run doctor again.',
+            }
+          }
+          if (remainingMs <= LOGIN_EXPIRY_WARN_MS) {
+            const hours = Math.max(1, Math.ceil(remainingMs / 3_600_000))
+            const remain = hours < 48 ? `${hours}h` : `${Math.ceil(hours / 24)}d`
+            return {
+              status: 'ok',
+              ...(authMethod && { authMethod }),
+              ...(planTier && { planTier }),
+              loginExpiresAt,
+              warning: `Login expires in ${remain} (${loginExpiresAt.slice(0, 10)}). Run claude to refresh your login.`,
+            }
+          }
+        }
+        return {
+          status: 'ok',
+          ...(authMethod && { authMethod }),
+          ...(planTier && { planTier }),
+          ...(loginExpiresAt && { loginExpiresAt }),
+        }
+      }
+      const base = process.env.ANTHROPIC_BASE_URL
+      const official = !base || (URL.canParse(base) && new URL(base).hostname === 'api.anthropic.com')
+      const provider = str(data.apiProvider)
+      if (!official || (provider && provider !== 'firstParty')) return { status: 'fallback' }
+      return {
+        status: 'unauthenticated',
+        ...(authMethod && { authMethod }),
+        ...(planTier && { planTier }),
+        ...(loginExpiresAt && { loginExpiresAt }),
+        problem: 'Claude Code is not signed in.',
+        fix: 'Run claude in a terminal and sign in, then run doctor again.',
+      }
+    } catch {
+      return { status: 'fallback' }
+    }
+  },
+  checkVersion(ver: string): string | undefined {
+    const parsed = parseSemver(ver)
+    if (!parsed) return undefined
+    const [major, minor, patch] = parsed
+    const [reqMajor, reqMinor, reqPatch] = CLAUDE_MIN
+    const ok =
+      major > reqMajor || (major === reqMajor && (minor > reqMinor || (minor === reqMinor && patch >= reqPatch)))
+    return ok ? undefined : 'This Claude Code is too old for this client. Update Claude Code to 2.1.220 or later.'
+  },
 }

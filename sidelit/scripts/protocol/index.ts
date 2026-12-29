@@ -3,11 +3,12 @@ import { agy } from './adapters/agy.ts'
 import { claude } from './adapters/claude.ts'
 import { codex } from './adapters/codex.ts'
 import { agyModels, claudeModels, codexModels } from './adapters/models.ts'
-import { agyQuota, claudeQuota, codexQuota } from './adapters/quota.ts'
+import { agyDoctor, agyQuota, claudeDoctor, claudeQuota, codexDoctor, codexQuota } from './adapters/quota.ts'
 
 export const agents = { codex, agy, claude }
 export const quotas = { codex: codexQuota, agy: agyQuota, claude: claudeQuota }
 export const models = { codex: codexModels, agy: agyModels, claude: claudeModels }
+export const diagnostics = { codex: codexDoctor, agy: agyDoctor, claude: claudeDoctor }
 
 /** Identifies which host coding CLI spawned this command from its own process env markers. */
 export function detectCoordinatorAgent(env: NodeJS.ProcessEnv): 'codex' | 'claude' | 'agy' | null {
@@ -25,6 +26,7 @@ export type {
   AgentEvent,
   Closed,
   ErrorKind,
+  FastAuthResult,
   ModelInfo,
   ModelReport,
   NoticeKind,
@@ -33,6 +35,7 @@ export type {
   QuotaCredits,
   QuotaReport,
   QuotaWindow,
+  SandboxReadiness,
   Session,
   Sink,
   TurnEnd,
