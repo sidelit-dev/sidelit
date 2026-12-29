@@ -1470,6 +1470,80 @@ test(
 )
 
 test(
+  'concrete quota error result followed by command_lifecycle cancelled preserves error/quota regardless of idle order',
+  opts,
+  async (t) => {
+    const detail = "You've hit your 5-hour limit · resets 10:20pm (America/Los_Angeles)"
+    const body = [
+      state('running'),
+      life('$id', 'queued'),
+      life('$id', 'started'),
+      says(detail, { error: 'rate_limit', api_error: 'usage_limit_reached', is_api_error_message: true }),
+      result({
+        subtype: 'success',
+        is_error: true,
+        terminal_reason: 'api_error',
+        api_error: 'usage_limit_reached',
+        result: detail,
+      }),
+    ]
+    const cases: [name: string, tail: Frame[]][] = [
+      ['cancelled before idle', [life('$id', 'cancelled'), state('idle')]],
+      ['idle before cancelled', [state('idle'), life('$id', 'cancelled')]],
+    ]
+    for (const [name, tail] of cases) {
+      const { sink } = await ended(t, [prompt([...body, ...tail])])
+      assert.deepEqual(sink.trace, ['ready', 'delivered', 'end error/quota'], name)
+      assert.deepEqual(sink.of('turnEnd')[0], { reason: 'error', kind: 'quota', detail }, name)
+    }
+  },
+)
+
+test(
+  'non-quota api_error result followed by command_lifecycle cancelled preserves error/provider and detail',
+  opts,
+  async (t) => {
+    const { sink } = await ended(t, [
+      prompt([
+        state('running'),
+        life('$id', 'queued'),
+        life('$id', 'started'),
+        result({ is_error: true, terminal_reason: 'api_error', result: 'Overloaded' }),
+        life('$id', 'cancelled'),
+        state('idle'),
+      ]),
+    ])
+    assert.equal(sink.trace.at(-1), 'end error/provider')
+    assert.deepEqual(sink.of('turnEnd')[0], { reason: 'error', kind: 'provider', detail: 'Overloaded' })
+  },
+)
+
+test(
+  'aborted or empty-detail error result followed by command_lifecycle cancelled still ends as aborted',
+  opts,
+  async (t) => {
+    const cases: [name: string, frame: Frame][] = [
+      ['aborted_streaming', aborted('aborted_streaming')],
+      ['empty-detail error', result({ is_error: true, terminal_reason: undefined, result: '' })],
+    ]
+    for (const [name, endFrame] of cases) {
+      const { sink } = await ended(t, [
+        prompt([
+          state('running'),
+          life('$id', 'queued'),
+          life('$id', 'started'),
+          endFrame,
+          life('$id', 'cancelled'),
+          state('idle'),
+        ]),
+      ])
+      assert.deepEqual(sink.of('turnEnd')[0], { reason: 'error', kind: 'other', detail: 'The turn was aborted.' }, name)
+      assert.equal(sink.trace.at(-1), 'end error/other', name)
+    }
+  },
+)
+
+test(
   'turn 2 omitting session_state_changed running completes cleanly on terminal command_lifecycle after idle',
   opts,
   async (t) => {

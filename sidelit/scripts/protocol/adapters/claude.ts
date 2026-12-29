@@ -122,29 +122,34 @@ function outcome(turn: Turn): TurnEnd {
   if (turn.signIn === 'auth') return failed('auth', 'The service kept refusing this account (HTTP 401).', SIGN_IN)
   if (turn.signIn === 'denied') return failed('provider', 'Claude was denied access (HTTP 403).')
   if (turn.refused) return failed('other', `Claude ${turn.refused} the input without running it.`)
-  if (turn.cancelled) return failed('other', 'The turn was aborted.')
   if (turn.lifecycleError)
     return failed('protocol', `Unexpected Claude command_lifecycle state "${turn.lifecycleError}".`)
   const last = turn.last
-  if (!last) return failed('protocol', 'Claude went idle without a result.')
+  if (!last)
+    return turn.cancelled
+      ? failed('other', 'The turn was aborted.')
+      : failed('protocol', 'Claude went idle without a result.')
   if (str(last.terminal_reason).startsWith('aborted')) return failed('other', 'The turn was aborted.')
   const isError =
     last.is_error === true ||
     last.is_error === 'true' ||
     Boolean(last.api_error) ||
     last.terminal_reason === 'api_error'
-  if (!isError && last.subtype === 'success') return { reason: 'done' }
   const errors = list(last.errors).map(String).join('; ')
-  if (!isError)
-    return failed(
-      'protocol',
-      str(last.result) || errors || `Unexpected Claude result subtype "${str(last.subtype) || 'missing'}".`,
-    )
-  const unchecked = uncheckedNotice(turn)
-  if (unchecked) return failed('provider', unchecked)
+  if (isError) {
+    const unchecked = uncheckedNotice(turn)
+    if (unchecked) return failed('provider', unchecked)
+    const detail =
+      str(last.result) || errors || str(last.api_error) || (last.terminal_reason === 'api_error' ? 'api_error' : '')
+    // Claude CLI emits command_lifecycle "cancelled" after an API error result; keep the concrete error detail.
+    if (detail || !turn.cancelled) return failed(errorKind(turn.failure, last), detail)
+    return failed('other', 'The turn was aborted.')
+  }
+  if (turn.cancelled) return failed('other', 'The turn was aborted.')
+  if (last.subtype === 'success') return { reason: 'done' }
   return failed(
-    errorKind(turn.failure, last),
-    str(last.result) || errors || str(last.api_error) || (last.terminal_reason === 'api_error' ? 'api_error' : ''),
+    'protocol',
+    str(last.result) || errors || `Unexpected Claude result subtype "${str(last.subtype) || 'missing'}".`,
   )
 }
 
