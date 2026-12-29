@@ -24,6 +24,9 @@ npx skills add sidelit-dev/sidelit
 
 # 3. Local clone copy (~/.claude/skills/sidelit and/or ~/.agents/skills/sidelit)
 node tools/install.mjs
+
+# Or run the CLI standalone via npm without installing the skill
+npx sidelit doctor
 ```
 
 Verify CLIs, sign-in state, config, and sandbox readiness, then restart your coordinating agent:

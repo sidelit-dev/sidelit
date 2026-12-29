@@ -1,7 +1,6 @@
 {
   "name": "sidelit",
-  "version": "0.6.0",
-  "private": true,
+  "version": "0.6.1",
   "description": "Cross-model code review and delegation through the coding CLIs you already use.",
   "license": "MIT",
   "homepage": "https://github.com/sidelit-dev/sidelit#readme",
@@ -13,19 +12,31 @@
     "url": "https://github.com/sidelit-dev/sidelit/issues"
   },
   "keywords": [
+    "sidelit",
     "ai-agents",
     "code-review",
     "codex",
     "claude-code",
     "antigravity",
     "multi-agent",
-    "agent-skills"
+    "agent-skills",
+    "developer-tools"
   ],
   "type": "module",
   "engines": {
     "node": ">=24.3"
   },
+  "bin": {
+    "sidelit": "sidelit/scripts/sidelit.mjs"
+  },
+  "files": [
+    "sidelit/",
+    "README.md",
+    "LICENSE",
+    "SECURITY.md"
+  ],
   "scripts": {
+    "prepublishOnly": "npm run check",
     "check": "npm run typecheck && npm run lint && npm run deps && npm test",
     "typecheck": "tsc --noEmit",
     "lint": "biome check .",
