@@ -9,7 +9,7 @@ import { expectJsonErr, expectJsonOk, isolatedHome, REPO_ROOT, runCli } from '..
 
 const opts = { timeout: 30_000 }
 
-test('VERSION matches package.json, package-lock.json, and .claude-plugin/marketplace.json', () => {
+test('VERSION matches package.json, package-lock.json, .claude-plugin/marketplace.json, and sidelit/SKILL.md', () => {
   const pkg = JSON.parse(readFileSync(join(REPO_ROOT, 'package.json'), 'utf8')) as { version: string }
   const lock = JSON.parse(readFileSync(join(REPO_ROOT, 'package-lock.json'), 'utf8')) as {
     version: string
@@ -19,12 +19,16 @@ test('VERSION matches package.json, package-lock.json, and .claude-plugin/market
     metadata: { version: string }
     plugins: { version: string }[]
   }
+  const skillMd = readFileSync(join(REPO_ROOT, 'sidelit', 'SKILL.md'), 'utf8')
+  const fm = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(skillMd)?.[1] ?? ''
+  const skillVersion = /^\s*version:\s*["']?([^\s"']+)["']?\s*$/m.exec(fm)?.[1]
 
   assert.equal(pkg.version, VERSION)
   assert.equal(lock.version, VERSION)
   assert.equal(lock.packages['']?.version, VERSION)
   assert.equal(market.metadata.version, VERSION)
   assert.equal(market.plugins[0]?.version, VERSION)
+  assert.equal(skillVersion, VERSION)
 })
 
 test(

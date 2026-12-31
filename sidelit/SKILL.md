@@ -8,6 +8,8 @@ description: >-
   "have Codex review this diff", "ask Claude for a second opinion", "let agy
   hunt for edge cases", or parallel multi-model cross-checks. Works from any
   coordinating agent. Not for your own built-in subagents.
+metadata:
+  version: 0.6.4
 ---
 
 # Sidelit

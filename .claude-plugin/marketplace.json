@@ -5,13 +5,13 @@
   },
   "metadata": {
     "description": "Cross-model code review and delegation through the coding CLIs you already use.",
-    "version": "0.6.3"
+    "version": "0.6.4"
   },
   "plugins": [
     {
       "name": "sidelit",
       "description": "Run Codex, Antigravity (agy), and Claude Code as persistent local sub-sessions over their native wire protocols.",
-      "version": "0.6.3",
+      "version": "0.6.4",
       "source": "./sidelit",
       "strict": false,
       "skills": ["./"]

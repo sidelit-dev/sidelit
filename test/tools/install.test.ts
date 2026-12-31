@@ -29,6 +29,7 @@ const timeout = { timeout: 60_000 }
 const NOT_INHERITED = new Set([
   'HOME',
   'USERPROFILE',
+  'CLAUDE_CONFIG_DIR',
   'SIDELIT_HOME',
   'SIDELIT_SESSION',
   'CLAUDECODE',
@@ -1017,6 +1018,221 @@ test(
   },
 )
 
+test(
+  '--status --json is strictly read-only, honors CLAUDE_CONFIG_DIR, and classifies absent, installed, linked, and blocked targets',
+  timeout,
+  (t) => {
+    const { run, dir, user } = rig(t)
+    const customClaude = join(dir, 'custom-claude-config')
+    const defaultAgents = join(user, '.agents', 'skills')
+
+    // 1. Missing default targets: --status --json must not create folders, locks, or files.
+    const emptyStatus = parseStatusJson(run(['--status', '--json'], ROOT, { CLAUDE_CONFIG_DIR: customClaude }))
+    assert.equal(emptyStatus.ok, true)
+    assert.match(emptyStatus.result.bundledVersion, /^\d+\.\d+\.\d+/)
+    assert.equal(emptyStatus.result.targets.length, 2)
+    assert.ok(samePath(emptyStatus.result.targets[0]?.folder ?? '', join(customClaude, 'skills')))
+    assert.ok(samePath(emptyStatus.result.targets[1]?.folder ?? '', defaultAgents))
+    for (const target of emptyStatus.result.targets) {
+      assert.equal(target.state, 'absent')
+      assert.match(target.stamp, /^[0-9a-f]{16}$/)
+      assert.equal(target.installedVersion, undefined)
+      assert.equal(target.reason, undefined)
+    }
+    assert.equal(existsSync(customClaude), false, '--status must not create CLAUDE_CONFIG_DIR')
+    assert.equal(existsSync(join(user, '.agents')), false, '--status must not create ~/.agents')
+
+    // 2. Installed, linked, and every blocked condition via explicit --to targets.
+    const installedDir = join(dir, 't-installed')
+    mkdirSync(join(installedDir, 'sidelit'), { recursive: true })
+    writeFileSync(join(installedDir, 'sidelit', 'SKILL.md'), '---\nname: sidelit\nmetadata:\n  version: 0.6.1\n---\n')
+
+    const linkedTarget = join(dir, 'external-skill')
+    mkdirSync(linkedTarget, { recursive: true })
+    writeFileSync(join(linkedTarget, 'SKILL.md'), '---\nname: sidelit\nversion: 0.6.2\n---\n')
+    const linkedDir = join(dir, 't-linked')
+    mkdirSync(linkedDir, { recursive: true })
+    linkDir(linkedTarget, join(linkedDir, 'sidelit'))
+
+    const gitDir = join(dir, 't-git')
+    mkdirSync(join(gitDir, 'sidelit', '.git'), { recursive: true })
+    writeFileSync(join(gitDir, 'sidelit', 'SKILL.md'), '---\nname: sidelit\n---\n')
+
+    const missingSkillDir = join(dir, 't-missing-skill')
+    mkdirSync(join(missingSkillDir, 'sidelit'), { recursive: true })
+
+    const fileDestDir = join(dir, 't-dest-file')
+    mkdirSync(fileDestDir, { recursive: true })
+    writeFileSync(join(fileDestDir, 'sidelit'), 'not a directory')
+
+    const folderFile = join(dir, 't-folder-file')
+    writeFileSync(folderFile, 'not a folder')
+
+    const backupMarkerDir = join(dir, 't-backup-marker')
+    mkdirSync(join(backupMarkerDir, 'sidelit'), { recursive: true })
+    writeFileSync(join(backupMarkerDir, 'sidelit', 'SKILL.md'), '---\nname: sidelit\n---\n')
+    writeFileSync(join(backupMarkerDir, 'sidelit', 'SKILL.md.old'), 'existing backup')
+
+    const allDirs = [installedDir, linkedDir, gitDir, missingSkillDir, fileDestDir, folderFile, backupMarkerDir]
+    const status = parseStatusJson(run(['--status', '--json', ...allDirs.flatMap((folder) => ['--to', folder])]))
+    assert.equal(status.ok, true)
+    const byFolder = (folder: string): StatusTarget => {
+      const found = status.result.targets.find((entry) => samePath(entry.folder, folder))
+      assert.ok(found, `missing target ${folder}`)
+      return found
+    }
+
+    const installed = byFolder(installedDir)
+    assert.equal(installed.state, 'installed')
+    assert.equal(installed.installedVersion, '0.6.1')
+    assert.match(installed.stamp, /^[0-9a-f]{16}$/)
+
+    const linked = byFolder(linkedDir)
+    assert.equal(linked.state, 'linked')
+    assert.equal(linked.installedVersion, '0.6.2')
+    assert.match(linked.stamp, /^[0-9a-f]{16}$/)
+
+    const blockedGit = byFolder(gitDir)
+    assert.equal(blockedGit.state, 'blocked')
+    assert.equal(blockedGit.reason, 'git_checkout')
+
+    const blockedMissing = byFolder(missingSkillDir)
+    assert.equal(blockedMissing.state, 'blocked')
+    assert.equal(blockedMissing.reason, 'missing_skill_md')
+
+    const blockedDestFile = byFolder(fileDestDir)
+    assert.equal(blockedDestFile.state, 'blocked')
+    assert.ok(typeof blockedDestFile.reason === 'string' && blockedDestFile.reason.length > 0)
+
+    const blockedFolderFile = byFolder(folderFile)
+    assert.equal(blockedFolderFile.state, 'blocked')
+    assert.ok(typeof blockedFolderFile.reason === 'string' && blockedFolderFile.reason.length > 0)
+
+    const blockedMarker = byFolder(backupMarkerDir)
+    assert.equal(blockedMarker.state, 'blocked')
+    assert.equal(blockedMarker.reason, 'backup_marker_conflict')
+
+    // Zero lock files created by read-only --status.
+    for (const folder of [installedDir, linkedDir, gitDir, missingSkillDir, fileDestDir, backupMarkerDir]) {
+      assert.equal(existsSync(join(folder, '.sidelit-install.lock')), false)
+    }
+  },
+)
+
+test(
+  '--expect-stamp with --json guards absent-to-created and installed-to-modified drift while allowing matching mutations',
+  timeout,
+  (t) => {
+    const { run, dir } = rig(t)
+
+    // 1. Stale stamp on a non-existent folder fails with conflict without creating the folder.
+    const missingSkills = join(dir, 'never-created-skills')
+    const badStampRes = run(['--to', missingSkills, '--expect-stamp', '0000000000000000', '--json'])
+    const badStampJson = parseErrorJson(badStampRes)
+    assert.equal(badStampJson.ok, false)
+    assert.equal(badStampJson.error.code, 'conflict')
+    assert.equal(existsSync(missingSkills), false, 'conflict on absent folder must not create folder')
+
+    // 2. Absent -> created drift before install aborts untouched with conflict.
+    const driftAbsent = join(dir, 'drift-absent')
+    const absentStatus = parseStatusJson(run(['--status', '--json', '--to', driftAbsent]))
+    const absentStamp = absentStatus.result.targets[0]?.stamp ?? assert.fail('missing stamp')
+    mkdirSync(join(driftAbsent, 'sidelit'), { recursive: true })
+    writeFileSync(join(driftAbsent, 'sidelit', 'SKILL.md'), '---\nname: sidelit\nversion: 0.1.0\n---\n')
+    const beforeDriftAbsent = tree(driftAbsent)
+
+    const absentConflictJson = parseErrorJson(run(['--to', driftAbsent, '--expect-stamp', absentStamp, '--json']))
+    assert.equal(absentConflictJson.ok, false)
+    assert.equal(absentConflictJson.error.code, 'conflict')
+    assert.deepEqual(tree(driftAbsent), beforeDriftAbsent, 'absent->created conflict must leave target untouched')
+
+    // 3. Matching stamp installs cleanly; installed -> modified drift aborts untouched with conflict.
+    const skills = join(dir, 'stamped-lifecycle')
+    const initialStamp =
+      parseStatusJson(run(['--status', '--json', '--to', skills])).result.targets[0]?.stamp ??
+      assert.fail('missing initial stamp')
+    const installedJson = parseActionJson(run(['--to', skills, '--expect-stamp', initialStamp, '--json']))
+    assert.equal(installedJson.ok, true)
+    assert.equal(installedJson.result.results[0]?.action, 'installed')
+    const installedStamp = installedJson.result.results[0]?.stamp ?? assert.fail('missing installed stamp')
+    assert.notEqual(installedStamp, initialStamp)
+
+    // Mutate SKILL.md so stamp drifts, then attempt upgrade and uninstall with the stale stamp.
+    writeFileSync(join(skills, 'sidelit', 'SKILL.md'), '---\nname: sidelit\nmetadata:\n  version: 0.9.9\n---\nmodified')
+    const beforeModified = tree(skills)
+    for (const args of [
+      ['--to', skills, '--expect-stamp', installedStamp, '--json'],
+      ['--uninstall', '--to', skills, '--expect-stamp', installedStamp, '--json'],
+    ]) {
+      const conflictJson = parseErrorJson(run(args))
+      assert.equal(conflictJson.ok, false)
+      assert.equal(conflictJson.error.code, 'conflict')
+      assert.deepEqual(tree(skills), beforeModified)
+    }
+
+    // 4. --expect-stamp without a single --to fails with usage code.
+    assert.equal(parseErrorJson(run(['--expect-stamp', installedStamp, '--json'])).error.code, 'usage')
+  },
+)
+
+test(
+  'install, upgrade, and --uninstall with --json return single-line envelopes, fresh stamps, and preserve backups',
+  timeout,
+  (t) => {
+    const { run, dir } = rig(t)
+    const skills = join(dir, 'json-lifecycle')
+    mkdirSync(skills, { recursive: true })
+
+    // Install
+    const installRun = run(['--to', skills, '--json'])
+    const installJson = parseActionJson(installRun)
+    assert.equal(installRun.out.length, 1, `expected single-line JSON stdout:\n${installRun.stdout}`)
+    assert.equal(installJson.ok, true)
+    assert.match(installJson.result.bundledVersion, /^\d+\.\d+\.\d+/)
+    assert.equal(installJson.result.results.length, 1)
+    const inst = installJson.result.results[0] ?? assert.fail('missing install result')
+    assert.ok(samePath(inst.folder, skills))
+    assert.ok(samePath(inst.path, join(skills, 'sidelit')))
+    assert.equal(inst.action, 'installed')
+    assert.equal(inst.backup, undefined)
+    assert.match(inst.stamp, /^[0-9a-f]{16}$/)
+
+    // Upgrade (with matching --expect-stamp after marker edit) preserves backup and updates stamp
+    writeFileSync(join(skills, 'sidelit', 'custom-marker.txt'), 'before-upgrade')
+    const preUpgradeStamp =
+      parseStatusJson(run(['--status', '--json', '--to', skills])).result.targets[0]?.stamp ??
+      assert.fail('missing pre-upgrade stamp')
+    const upgradeRun = run(['--to', skills, '--expect-stamp', preUpgradeStamp, '--json'])
+    const upgradeJson = parseActionJson(upgradeRun)
+    assert.equal(upgradeRun.out.length, 1)
+    const upg = upgradeJson.result.results[0] ?? assert.fail('missing upgrade result')
+    assert.equal(upg.action, 'upgraded')
+    assert.ok(typeof upg.backup === 'string' && existsSync(join(upg.backup, 'custom-marker.txt')))
+    assert.ok(existsSync(join(upg.backup, 'SKILL.md.old')))
+    assert.match(upg.stamp, /^[0-9a-f]{16}$/)
+
+    // Uninstall (with matching --expect-stamp) moves skill to backup and updates stamp to absent stamp
+    writeFileSync(join(skills, 'sidelit', 'before-uninstall.txt'), 'kept-in-backup')
+    const preUninstallStamp =
+      parseStatusJson(run(['--status', '--json', '--to', skills])).result.targets[0]?.stamp ??
+      assert.fail('missing pre-uninstall stamp')
+    const uninstallRun = run(['--uninstall', '--to', skills, '--expect-stamp', preUninstallStamp, '--json'])
+    const uninstallJson = parseActionJson(uninstallRun)
+    assert.equal(uninstallRun.out.length, 1)
+    const uninst = uninstallJson.result.results[0] ?? assert.fail('missing uninstall result')
+    assert.equal(uninst.action, 'uninstalled')
+    assert.ok(typeof uninst.backup === 'string' && existsSync(join(uninst.backup, 'before-uninstall.txt')))
+    assert.equal(existsSync(join(skills, 'sidelit')), false)
+    assert.match(uninst.stamp, /^[0-9a-f]{16}$/)
+    assert.notEqual(uninst.stamp, upg.stamp)
+
+    // Subsequent status matches post-uninstall stamp and reports absent
+    const afterStatus = parseStatusJson(run(['--status', '--json', '--to', skills]))
+    assert.equal(afterStatus.result.targets[0]?.state, 'absent')
+    assert.equal(afterStatus.result.targets[0]?.stamp, uninst.stamp)
+  },
+)
+
 // ── Helpers ─────────────────────────────────────────────────────────────────
 
 type Row = Map<string, string>
@@ -1040,10 +1256,10 @@ function rig(t: TestContext) {
   t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }))
   const env = { ...inherited, HOME: user, USERPROFILE: user, SIDELIT_HOME: join(dir, 'sidelit-home') }
 
-  function run(args: string[], repo = ROOT): Run {
+  function run(args: string[], repo = ROOT, extraEnv: Record<string, string> = {}): Run {
     const result = spawnSync(process.execPath, [join(repo, 'tools', 'install.mjs'), ...args], {
       cwd: repo,
-      env,
+      env: { ...env, ...extraEnv },
       encoding: 'utf8',
       windowsHide: true,
       timeout: 45_000,
@@ -1052,6 +1268,42 @@ function rig(t: TestContext) {
     return { code, stdout, stderr, out: lines(stdout), err: lines(stderr) }
   }
   return { run, dir, user }
+}
+
+interface StatusTarget {
+  folder: string
+  path: string
+  state: 'absent' | 'installed' | 'linked' | 'blocked'
+  installedVersion?: string
+  stamp: string
+  reason?: string
+}
+
+interface ActionResult {
+  folder: string
+  path: string
+  action: 'installed' | 'upgraded' | 'uninstalled' | 'absent'
+  backup?: string
+  stamp: string
+}
+
+function parseSingleJson(run: Run, expectedCode: number): unknown {
+  const shown = `exit ${run.code}\nstdout:\n${run.stdout}\nstderr:\n${run.stderr}`
+  assert.equal(run.code, expectedCode, shown)
+  assert.equal(run.out.length, 1, `expected single-line JSON:\n${shown}`)
+  return JSON.parse(run.out[0] ?? '')
+}
+
+function parseStatusJson(run: Run): { ok: true; result: { bundledVersion: string; targets: StatusTarget[] } } {
+  return parseSingleJson(run, 0) as { ok: true; result: { bundledVersion: string; targets: StatusTarget[] } }
+}
+
+function parseActionJson(run: Run): { ok: true; result: { bundledVersion: string; results: ActionResult[] } } {
+  return parseSingleJson(run, 0) as { ok: true; result: { bundledVersion: string; results: ActionResult[] } }
+}
+
+function parseErrorJson(run: Run): { ok: false; error: { code: string; message: string } } {
+  return parseSingleJson(run, 1) as { ok: false; error: { code: string; message: string } }
 }
 
 /** A run that worked on `count` folders: exit 0, one field line per folder, then next. Returns the folder lines. */

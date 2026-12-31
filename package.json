@@ -1,6 +1,6 @@
 {
   "name": "sidelit",
-  "version": "0.6.3",
+  "version": "0.6.4",
   "description": "Cross-model code review and delegation through the coding CLIs you already use.",
   "license": "MIT",
   "homepage": "https://github.com/sidelit-dev/sidelit#readme",
@@ -32,6 +32,7 @@
   "files": [
     "dist/",
     "sidelit/",
+    "tools/install.mjs",
     "README.md",
     "LICENSE",
     "SECURITY.md"
