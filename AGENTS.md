@@ -25,7 +25,7 @@ tools/                check-deps, installer, protocol recorder
 
 - First principles: solve only real constraints and core needs with the simplest direct design.
 - One-way dependencies: `cli` → `host` → `protocol`. `tools/check-deps.mjs` enforces every allowed import, vendor boundary, and file header.
-- Vendor specifics live in `sidelit/scripts/protocol/adapters/`. In code, whole-word vendor names (`codex`, `agy`, `antigravity`, `claude`, `gemini`) appear only there, in `protocol/index.ts`, and in `host/config.ts`.
+- Vendor specifics live in `sidelit/scripts/protocol/adapters/`. In code, vendor tokens (`codex`, `agy`, `antigravity`, `claude`, `gemini`, including underscore-joined identifiers such as `CODEX_THREAD_ID`) appear only there, in `protocol/index.ts` (single `vendors` registry and coordinator env detection), `protocol/spawn.ts` (parent env-marker sanitization), `host/config.ts`, and standalone `wsl.mjs`.
 - `protocol/` knows nothing about sessions, CLI arguments, or this skill; it imports only `node:` built-ins and its own files. `protocol/types.ts` is the contract between layers.
 - No runtime dependencies: only `node:` built-ins under `sidelit/`.
 - Only promise what the code observes or enforces (`cleanup=confirmed` only when the attached process tree is proven gone).
