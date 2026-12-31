@@ -458,35 +458,153 @@ function claudeCredits(rl: Fields): QuotaCredits | undefined {
   }
 }
 
-function claudeLimitLabel(entry: Fields): string {
+interface ParsedScope {
+  id?: string
+  display?: string
+}
+
+const KNOWN_SCOPED_LEGACY = [
+  ['seven_day_fable', 'Fable'],
+  ['seven_day_opus', 'Opus'],
+  ['seven_day_sonnet', 'Sonnet'],
+  ['seven_day_cowork', 'Cowork'],
+  ['seven_day_oauth_apps', 'OAuth Apps'],
+] as const
+
+function scopeSlug(raw: string): string {
+  return raw
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_|_$/g, '')
+}
+
+/** Extracts machine slug and human label from string, flat object, or nested `{ model }` scopes. */
+function parseScope(raw: unknown): ParsedScope {
+  if (typeof raw === 'string') {
+    const text = raw.trim()
+    return text ? { id: text, display: text } : {}
+  }
+  const obj = fields(raw)
+  const nested = fields(obj.model)
+  const display =
+    str(obj.display_name) ||
+    str(nested.display_name) ||
+    str(obj.label) ||
+    str(nested.label) ||
+    str(obj.name) ||
+    str(nested.name) ||
+    str(obj.title) ||
+    str(obj.slug) ||
+    str(nested.slug) ||
+    str(obj.key) ||
+    str(obj.model) ||
+    undefined
+  const id =
+    str(obj.slug) || str(nested.slug) || str(obj.key) || str(obj.id) || str(nested.id) || str(obj.model) || display
+  return { ...(id && { id }), ...(display && { display }) }
+}
+
+function claudePercent(entry: Fields): { used?: number; precise: boolean } {
+  const precise = num(entry.percent_precise) ?? num(entry.utilization_precise)
+  if (precise !== undefined) return { used: precise, precise: true }
+  return { used: num(entry.percent) ?? num(entry.utilization), precise: false }
+}
+
+function claudeLimitLabel(entry: Fields, scope: ParsedScope): string {
   const kind = str(entry.kind)
   const group = str(entry.group)
-  const scope = str(entry.scope)
-  if (kind === 'session' && !scope) return '5h'
-  if (kind === 'weekly_all' && !scope) return '7d'
-  if (scope) {
-    if (group === 'weekly' || kind.startsWith('weekly')) return `7d_${scope}`
-    if (group === 'session' || kind.startsWith('session')) return `5h_${scope}`
-    return scope
+  if (kind === 'session' && !scope.id) return '5h'
+  if (kind === 'weekly_all' && !scope.id) return '7d'
+  const slug = scope.id ? scopeSlug(scope.id) : ''
+  if (slug) {
+    if (group === 'weekly' || kind.startsWith('weekly')) return `7d_${slug}`
+    if (group === 'session' || kind.startsWith('session')) return `5h_${slug}`
+    return slug
   }
   if (kind.startsWith('weekly_')) return `7d_${kind.slice('weekly_'.length)}`
   if (kind.startsWith('session_')) return `5h_${kind.slice('session_'.length)}`
-  return str(entry.label) || str(entry.name) || kind || group
+  return str(entry.display_name) || str(entry.label) || str(entry.name) || kind || group
 }
 
 function claudeWindows(rl: Fields): QuotaWindow[] {
+  const limits = list(rl.limits).map(fields)
+  const modelScoped = list(rl.model_scoped).map(fields)
+  const consumedScoped = new Set<number>()
+  const unscopedWeeklyCount = limits.filter((e) => {
+    const kind = str(e.kind)
+    return (kind === 'weekly_scoped' || kind === 'session_scoped') && !parseScope(e.scope).id
+  }).length
+
+  const matchModelScoped = (resetsAt?: string): ParsedScope => {
+    const pick = (i: number): ParsedScope => {
+      consumedScoped.add(i)
+      return parseScope(modelScoped[i])
+    }
+    if (resetsAt) {
+      const idx = modelScoped.findIndex((m, i) => !consumedScoped.has(i) && isoText(m.resets_at) === resetsAt)
+      if (idx >= 0) return pick(idx)
+    }
+    if (unscopedWeeklyCount === 1 && modelScoped.length === 1 && !consumedScoped.has(0)) return pick(0)
+    const legacyHits = KNOWN_SCOPED_LEGACY.filter(([key]) => object(rl[key]))
+    if (resetsAt) {
+      const matched = legacyHits.find(([key]) => isoText(fields(rl[key]).resets_at) === resetsAt)
+      if (matched) return { id: scopeSlug(matched[1]), display: matched[1] }
+    }
+    const sole = legacyHits[0]
+    if (unscopedWeeklyCount === 1 && legacyHits.length === 1 && sole) {
+      return { id: scopeSlug(sole[1]), display: sole[1] }
+    }
+    return {}
+  }
+
   const canonical: QuotaWindow[] = []
-  for (const entry of list(rl.limits).map(fields)) {
-    const precise = num(entry.percent_precise)
-    const used = precise ?? num(entry.percent)
-    const label = claudeLimitLabel(entry)
-    if (!label || used === undefined) continue
+  const seenLabels = new Set<string>()
+  for (const entry of limits) {
+    const { used, precise } = claudePercent(entry)
+    if (used === undefined) continue
+    const kind = str(entry.kind)
+    const resetsAt = isoText(entry.resets_at)
+    let scope = parseScope(entry.scope)
+    if (!scope.id && (kind === 'weekly_scoped' || kind === 'session_scoped')) {
+      const entryNamed = parseScope({
+        display_name: entry.display_name,
+        label: entry.label,
+        name: entry.name,
+        slug: entry.slug,
+        model: entry.model,
+      })
+      scope = entryNamed.id ? entryNamed : matchModelScoped(resetsAt)
+    }
+    const label = claudeLimitLabel(entry, scope)
+    if (!label) continue
+    seenLabels.add(label)
     canonical.push(
-      makeWindow(label, used, isoText(entry.resets_at), {
-        precise: precise !== undefined,
-        scope: str(entry.scope) || undefined,
+      makeWindow(label, used, resetsAt, {
+        precise,
+        scope: scope.display,
         severity: str(entry.severity) || undefined,
         active: entry.is_active === true ? true : undefined,
+      }),
+    )
+  }
+
+  // Append any model_scoped weekly entries not already represented in limits[].
+  for (const [i, item] of modelScoped.entries()) {
+    if (consumedScoped.has(i)) continue
+    const { used, precise } = claudePercent(item)
+    const scope = parseScope(item)
+    const slug = scope.id ? scopeSlug(scope.id) : ''
+    if (used === undefined || !slug) continue
+    const label = `7d_${slug}`
+    if (seenLabels.has(label)) continue
+    seenLabels.add(label)
+    canonical.push(
+      makeWindow(label, used, isoText(item.resets_at), {
+        precise,
+        scope: scope.display,
+        severity: str(item.severity) || undefined,
+        active: item.is_active === true ? true : undefined,
       }),
     )
   }
@@ -498,10 +616,14 @@ function claudeWindows(rl: Fields): QuotaWindow[] {
     ['seven_day', '7d'],
   ] as const) {
     const w = fields(rl[key])
-    const precise = num(w.utilization_precise)
-    const used = precise ?? num(w.utilization)
+    const { used, precise } = claudePercent(w)
+    if (used !== undefined) legacy.push(makeWindow(label, used, isoText(w.resets_at), { precise }))
+  }
+  for (const [key, display] of KNOWN_SCOPED_LEGACY) {
+    const w = fields(rl[key])
+    const { used, precise } = claudePercent(w)
     if (used !== undefined)
-      legacy.push(makeWindow(label, used, isoText(w.resets_at), { precise: precise !== undefined }))
+      legacy.push(makeWindow(`7d_${scopeSlug(display)}`, used, isoText(w.resets_at), { precise, scope: display }))
   }
   return legacy
 }

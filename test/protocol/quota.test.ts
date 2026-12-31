@@ -782,6 +782,89 @@ test('claude quota prefers canonical rate_limits.limits[] and surfaces extra_usa
   assert.match(cappedReport.note ?? '', /extra usage spend limit reached/i)
 })
 
+test('claude quota resolves weekly_scoped object/nested scopes, model_scoped pairing, and standalone model_scoped entries', {
+  timeout: 30_000,
+}, async (t) => {
+  const objectScopes = scriptRig(t, [
+    on(claudeControl('initialize'), [
+      claudeOk({
+        account: { apiProvider: 'firstParty', tokenSource: 'oauth', apiKeySource: 'none', subscriptionType: 'max' },
+      }),
+    ]),
+    on(claudeControl('get_usage'), [
+      claudeOk({
+        subscription_type: 'max',
+        rate_limits_available: true,
+        rate_limits: {
+          limits: [
+            { kind: 'session', group: 'session', percent: 12.7, percent_precise: 12.7, is_active: true },
+            { kind: 'weekly_all', group: 'weekly', percent: 5.2, percent_precise: 5.2 },
+            {
+              kind: 'weekly_scoped',
+              group: 'weekly',
+              percent: 0,
+              resets_at: '2027-01-06T01:00:00Z',
+              scope: { display_name: 'Fable', slug: 'fable', model: 'claude-fable-5-2' },
+            },
+            {
+              kind: 'weekly_scoped',
+              group: 'weekly',
+              percent: 25,
+              resets_at: '2027-01-06T01:00:00Z',
+              scope: { model: { display_name: 'Sonnet Only' } },
+            },
+          ],
+        },
+      }),
+    ]),
+  ])
+  const objectReport = await quotas.claude(objectScopes.command)
+  assert.equal(objectReport.ok, true)
+  assert.deepEqual(objectReport.windows, [
+    { label: '5h', usedPercent: 12.7, leftPercent: 87.3, active: true },
+    { label: '7d', usedPercent: 5.2, leftPercent: 94.8 },
+    { label: '7d_fable', usedPercent: 0, leftPercent: 100, resetsAt: '2027-01-06T01:00:00.000Z', scope: 'Fable' },
+    {
+      label: '7d_sonnet_only',
+      usedPercent: 25,
+      leftPercent: 75,
+      resetsAt: '2027-01-06T01:00:00.000Z',
+      scope: 'Sonnet Only',
+    },
+  ])
+
+  const pairedAndStandalone = scriptRig(t, [
+    on(claudeControl('initialize'), [
+      claudeOk({
+        account: { apiProvider: 'firstParty', tokenSource: 'oauth', apiKeySource: 'none', subscriptionType: 'max' },
+      }),
+    ]),
+    on(claudeControl('get_usage'), [
+      claudeOk({
+        subscription_type: 'max',
+        rate_limits_available: true,
+        rate_limits: {
+          limits: [
+            { kind: 'weekly_all', group: 'weekly', percent: 10, resets_at: '2027-01-06T01:00:00Z' },
+            { kind: 'weekly_scoped', group: 'weekly', percent: 0, resets_at: '2027-01-06T01:00:00Z', scope: null },
+          ],
+          model_scoped: [
+            { display_name: 'Fable', slug: 'fable', percent: 0, resets_at: '2027-01-06T01:00:00Z' },
+            { display_name: 'Opus', slug: 'opus', percent: 40, resets_at: '2027-01-07T00:00:00Z' },
+          ],
+        },
+      }),
+    ]),
+  ])
+  const pairedReport = await quotas.claude(pairedAndStandalone.command)
+  assert.equal(pairedReport.ok, true)
+  assert.deepEqual(pairedReport.windows, [
+    { label: '7d', usedPercent: 10, leftPercent: 90, resetsAt: '2027-01-06T01:00:00.000Z' },
+    { label: '7d_fable', usedPercent: 0, leftPercent: 100, resetsAt: '2027-01-06T01:00:00.000Z', scope: 'Fable' },
+    { label: '7d_opus', usedPercent: 40, leftPercent: 60, resetsAt: '2027-01-07T00:00:00.000Z', scope: 'Opus' },
+  ])
+})
+
 // ── Agy ──────────────────────────────────────────────────────────────────────
 
 test('agy quota runs --version then usage --output-format json and acp without auto-update, skips disabled buckets, and ignores epoch-0 resets', {

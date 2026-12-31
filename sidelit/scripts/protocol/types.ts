@@ -1,7 +1,7 @@
 // The contract between the host layer and every vendor CLI adapter.
 
 /** Single source of truth for the skill's protocol client version. */
-export const VERSION = '0.6.2'
+export const VERSION = '0.6.3'
 
 /** Maximum characters accepted for a single reply or thought buffer. */
 export const MAX_TEXT_CHARS = 200_000
