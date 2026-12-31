@@ -20,12 +20,13 @@ const unlock = () => {
   release?.()
 }
 
-function append(meta: store.Meta, seq: number, type: string, fields: Record<string, unknown>): number {
-  store.appendEvent(id, { seq: seq + 1, ts: now(), turn: meta.turn, type, ...fields })
-  return seq + 1
+function append(meta: store.Meta, seq: number, type: string, fields: Record<string, unknown>): store.EventRecord {
+  const record: store.EventRecord = { seq: seq + 1, ts: now(), turn: meta.turn, type, ...fields }
+  store.appendEvent(id, record)
+  return record
 }
 
-function reconcile(meta: store.Meta): void {
+function reconcile(meta: store.Meta): store.EventRecord[] {
   if (store.aliveLeftovers(meta).length === 0) {
     const dir = store.sessionDir(id)
     try {
@@ -37,16 +38,26 @@ function reconcile(meta: store.Meta): void {
       }
     } catch {}
   }
-  let seq = store.repairEventLog(id)
+  let { seq, events } = store.repairAndReadEvents(id)
   const last = meta.lastTurn
   if (last?.outcome !== undefined) {
-    const logged = store.readEvents(id).some((e) => e.type === 'turn_end' && e.turn === last.n)
+    const logged = events.some((e) => e.type === 'turn_end' && e.turn === last.n)
     if (!logged) {
       const { outcome, kind, detail, hint, usage, context, model } = last
-      seq = append(meta, seq, 'turn_end', { outcome, kind, detail, hint, usage, ...(context && { context }), model })
+      const record = append(meta, seq, 'turn_end', {
+        outcome,
+        kind,
+        detail,
+        hint,
+        usage,
+        ...(context && { context }),
+        model,
+      })
+      events.push(record)
+      seq = record.seq
     }
   }
-  if (meta.status === 'idle' || meta.workerPid === null) return
+  if (meta.status === 'idle' || meta.workerPid === null) return events
   if (last?.outcome === undefined) {
     const ending =
       meta.turn === 0
@@ -65,13 +76,14 @@ function reconcile(meta: store.Meta): void {
   store.writeMeta(meta)
   if (last?.outcome === undefined && meta.lastTurn) {
     const { outcome, kind, detail, hint, model } = meta.lastTurn
-    append(meta, seq, 'turn_end', { outcome, kind, detail, hint, model })
+    events.push(append(meta, seq, 'turn_end', { outcome, kind, detail, hint, model }))
   }
+  return events
 }
 
-function failStart(meta: store.Meta, error: unknown): never {
+function failStart(meta: store.Meta, seq: number, error: unknown): never {
   const detail = error instanceof Error ? error.message : String(error)
-  append(meta, store.readEvents(id).at(-1)?.seq ?? 0, 'handshake_failed', { kind: 'config', detail })
+  append(meta, seq, 'handshake_failed', { kind: 'config', detail })
   if (meta.turn === 0) meta.lastTurn = { n: 0, outcome: 'error', kind: 'config', detail, startedAt: now(), tools: 0 }
   Object.assign(meta, { status: 'idle', updatedAt: now(), ...NO_WORKER })
   store.writeMeta(meta)
@@ -107,7 +119,7 @@ async function main(): Promise<void> {
     console.error(`Session ${id} already has a live worker (${meta.workerPid}).`)
     process.exit(1)
   }
-  reconcile(meta)
+  const initialEvents = reconcile(meta)
   process.env[SUB_SESSION_ENV] = id
   let agent: Agent
   try {
@@ -115,7 +127,7 @@ async function main(): Promise<void> {
     if (!entry) throw new Error(`"${meta.agent}" is not a supported agent.`)
     agent = entry.create(resolveCommand(entry.command))
   } catch (error) {
-    failStart(meta, error)
+    failStart(meta, initialEvents.at(-1)?.seq ?? 0, error)
   }
 
   let lastActive = Date.now()
@@ -146,7 +158,7 @@ async function main(): Promise<void> {
   else delete meta.leftoverPids
   store.writeMeta(meta)
 
-  handle = startSession({ agent, meta, scratchDir: store.sessionDir(id) })
+  handle = startSession({ agent, meta, scratchDir: store.sessionDir(id), initialEvents })
   const running = handle
   const exit = (code: number) => {
     channel.close()

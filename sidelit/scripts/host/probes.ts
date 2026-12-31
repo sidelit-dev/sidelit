@@ -7,19 +7,18 @@ import {
   type QuotaReport,
   quotas,
   resolveCommand,
+  type VendorId,
 } from '../protocol/index.ts'
-import { AGENTS, normalizeAgent } from './config.ts'
+import { AGENTS } from './config.ts'
 
 export type AgentQuota = QuotaReport & { agent: string }
 export type AgentModels = ModelReport & { agent: string }
 
-type AgentName = keyof typeof agents
-
 async function runProbes<R>(
-  probes: Record<AgentName, (command: Command) => Promise<R>>,
-  requested: string[],
+  probes: Record<VendorId, (command: Command) => Promise<R>>,
+  requested: readonly VendorId[],
 ): Promise<((R & { agent: string }) | { agent: string; ok: false; errorCode?: 'not_installed'; error: string })[]> {
-  const names = (requested.length ? [...new Set(requested.map(normalizeAgent))] : AGENTS) as AgentName[]
+  const names = requested.length ? [...new Set(requested)] : AGENTS
   return Promise.all(
     names.map(async (name) => {
       try {
@@ -38,5 +37,5 @@ async function runProbes<R>(
   )
 }
 
-export const checkQuota = (requested: string[] = []): Promise<AgentQuota[]> => runProbes(quotas, requested)
-export const listModels = (requested: string[] = []): Promise<AgentModels[]> => runProbes(models, requested)
+export const checkQuota = (requested: readonly VendorId[] = []): Promise<AgentQuota[]> => runProbes(quotas, requested)
+export const listModels = (requested: readonly VendorId[] = []): Promise<AgentModels[]> => runProbes(models, requested)

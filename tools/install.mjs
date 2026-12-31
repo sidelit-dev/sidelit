@@ -41,6 +41,9 @@ function fail(message, code = 'usage') {
 
 const field = (value) => (/[\s"]/.test(value) ? JSON.stringify(value) : value)
 const key = (dir) => (process.platform === 'win32' ? dir.toLowerCase() : dir)
+const defaultClaudeSkillsDir = () =>
+  path.join(process.env.CLAUDE_CONFIG_DIR?.trim() || path.join(os.homedir(), '.claude'), 'skills')
+const defaultAgentsSkillsDir = () => path.join(os.homedir(), '.agents', 'skills')
 
 function readSkillVersion(skillMdPath) {
   let text
@@ -484,12 +487,7 @@ async function main() {
     if (options.uninstall || options.replaceGit || options.expectStamp !== undefined) {
       fail(`--status cannot be combined with --uninstall, --replace-git, or --expect-stamp. ${USAGE}`)
     }
-    const statusNamed = options.to.length
-      ? options.to
-      : [
-          path.join(process.env.CLAUDE_CONFIG_DIR?.trim() || path.join(os.homedir(), '.claude'), 'skills'),
-          path.join(os.homedir(), '.agents', 'skills'),
-        ]
+    const statusNamed = options.to.length ? options.to : [defaultClaudeSkillsDir(), defaultAgentsSkillsDir()]
     const statusFolders = [...new Map(statusNamed.map((dir) => [key(canonical(dir)), path.resolve(dir)])).values()]
     const targets = statusFolders.map(inspectTarget)
     if (options.json) {
@@ -513,13 +511,16 @@ async function main() {
     fail(`--expect-stamp requires a single --to <skills folder>. ${USAGE}`)
   }
 
-  // Both agents' homes when the person names none; Codex and agy read ~/.agents, Claude Code ~/.claude. A folder named
+  // Both agents' homes when the person names none; Codex and agy read ~/.agents, Claude Code ~/.claude (or CLAUDE_CONFIG_DIR). A folder named
   // twice (or reached through a symlink/junction) is one target: a second pass would drop the real backup.
   const named = options.to.length
     ? options.to
-    : ['.claude', '.agents'].map((dir) => path.join(os.homedir(), dir, 'skills')).filter((dir) => fs.existsSync(dir))
+    : [defaultClaudeSkillsDir(), defaultAgentsSkillsDir()].filter((dir) => fs.existsSync(dir))
   const targets = [...new Map(named.map((dir) => [key(canonical(dir)), path.resolve(dir)])).values()]
-  if (!targets.length) fail(`Neither ~/.claude/skills nor ~/.agents/skills exists. Pass --to <skills folder>. ${USAGE}`)
+  if (!targets.length) {
+    const claudeLabel = process.env.CLAUDE_CONFIG_DIR?.trim() ? defaultClaudeSkillsDir() : '~/.claude/skills'
+    fail(`Neither ${claudeLabel} nor ~/.agents/skills exists. Pass --to <skills folder>. ${USAGE}`)
+  }
 
   // Every target is checked before any is changed: a refusal leaves all of them as they were.
   const src = canonical(SOURCE)

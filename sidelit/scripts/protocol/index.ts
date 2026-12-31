@@ -11,15 +11,15 @@ export const vendors = {
   claude: { agent: claude, quota: claudeQuota, models: claudeModels, doctor: claudeDoctor },
 } as const
 
-type VendorId = keyof typeof vendors
+export type VendorId = keyof typeof vendors
+export const VENDOR_IDS = Object.freeze(Object.keys(vendors) as VendorId[])
+
 type VendorField<K extends keyof (typeof vendors)[VendorId]> = {
   [V in VendorId]: (typeof vendors)[V][K]
 }
 
 function pickVendor<K extends keyof (typeof vendors)[VendorId]>(field: K): VendorField<K> {
-  return Object.fromEntries(
-    (Object.keys(vendors) as VendorId[]).map((name) => [name, vendors[name][field]]),
-  ) as VendorField<K>
+  return Object.fromEntries(VENDOR_IDS.map((name) => [name, vendors[name][field]])) as VendorField<K>
 }
 
 export const agents = pickVendor('agent')

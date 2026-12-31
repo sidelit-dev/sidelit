@@ -1233,6 +1233,62 @@ test(
   },
 )
 
+test(
+  'default install and --uninstall without --to honor CLAUDE_CONFIG_DIR when ~/.claude/skills and ~/.agents/skills do not exist',
+  timeout,
+  (t) => {
+    const { run, dir, user } = rig(t)
+    const customClaude = join(dir, 'custom-claude-config')
+    const customSkills = join(customClaude, 'skills')
+    mkdirSync(customSkills, { recursive: true })
+    const extraEnv = { CLAUDE_CONFIG_DIR: customClaude }
+
+    assert.equal(existsSync(join(user, '.claude', 'skills')), false)
+    assert.equal(existsSync(join(user, '.agents', 'skills')), false)
+
+    // 1. --status --json reports <CLAUDE_CONFIG_DIR>/skills as absent.
+    const beforeStatus = parseStatusJson(run(['--status', '--json'], ROOT, extraEnv))
+    assert.equal(beforeStatus.ok, true)
+    const beforeTarget = beforeStatus.result.targets.find((entry) => samePath(entry.folder, customSkills))
+    assert.ok(beforeTarget, `missing ${customSkills} in ${JSON.stringify(beforeStatus.result.targets)}`)
+    assert.equal(beforeTarget.state, 'absent')
+
+    // 2. Default install (without --to) installs sidelit into <CLAUDE_CONFIG_DIR>/skills/sidelit.
+    const installJson = parseActionJson(run(['--json'], ROOT, extraEnv))
+    assert.equal(installJson.ok, true)
+    assert.equal(installJson.result.results.length, 1)
+    const installed = installJson.result.results[0] ?? assert.fail('missing install result')
+    assert.ok(samePath(installed.folder, customSkills), `folder=${installed.folder}`)
+    assert.ok(samePath(installed.path, join(customSkills, 'sidelit')), `path=${installed.path}`)
+    assert.equal(installed.action, 'installed')
+    assert.ok(existsSync(join(customSkills, 'sidelit', 'SKILL.md')))
+    assert.equal(existsSync(join(user, '.claude')), false, 'install must not create ~/.claude')
+    assert.equal(existsSync(join(user, '.agents')), false, 'install must not create ~/.agents')
+
+    // 3. Subsequent --status --json reports <CLAUDE_CONFIG_DIR>/skills as installed.
+    const afterInstallStatus = parseStatusJson(run(['--status', '--json'], ROOT, extraEnv))
+    const installedTarget = afterInstallStatus.result.targets.find((entry) => samePath(entry.folder, customSkills))
+    assert.ok(installedTarget, `missing ${customSkills} after install`)
+    assert.equal(installedTarget.state, 'installed')
+    assert.equal(installedTarget.installedVersion, installJson.result.bundledVersion)
+
+    // 4. Default --uninstall (without --to) removes <CLAUDE_CONFIG_DIR>/skills/sidelit into a backup.
+    const uninstallJson = parseActionJson(run(['--uninstall', '--json'], ROOT, extraEnv))
+    assert.equal(uninstallJson.ok, true)
+    assert.equal(uninstallJson.result.results.length, 1)
+    const uninstalled = uninstallJson.result.results[0] ?? assert.fail('missing uninstall result')
+    assert.ok(samePath(uninstalled.folder, customSkills), `folder=${uninstalled.folder}`)
+    assert.equal(uninstalled.action, 'uninstalled')
+    assert.ok(typeof uninstalled.backup === 'string' && existsSync(join(uninstalled.backup, 'SKILL.md.old')))
+    assert.equal(existsSync(join(customSkills, 'sidelit')), false)
+
+    const afterUninstallStatus = parseStatusJson(run(['--status', '--json'], ROOT, extraEnv))
+    const absentTarget = afterUninstallStatus.result.targets.find((entry) => samePath(entry.folder, customSkills))
+    assert.ok(absentTarget, `missing ${customSkills} after uninstall`)
+    assert.equal(absentTarget.state, 'absent')
+  },
+)
+
 // ── Helpers ─────────────────────────────────────────────────────────────────
 
 type Row = Map<string, string>

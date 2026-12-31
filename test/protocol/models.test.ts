@@ -104,6 +104,22 @@ test('agy models are still returned when session/close is refused or never answe
   }
 })
 
+test('agy models are still returned when session/close exits immediately without replying', opts, async (t) => {
+  for (const [label, close] of [
+    ['exited 0', { ...on('session/close'), exit: 0 }],
+    ['exited 1', { ...on('session/close'), exit: 1 }],
+  ] as const) {
+    const rig = scriptRig(t, [...agyRules(), close], { jsonrpc: true })
+    const report = await models.agy(rig.command)
+    assertAgyModels(report, label)
+    assert.deepEqual(
+      rig.frames('session/close').map(({ params }) => params),
+      [{ sessionId: 'sess-models' }],
+      label,
+    )
+  }
+})
+
 // ── Claude ───────────────────────────────────────────────────────────────────
 
 test('claude models carry their flags, and the applied effort only on the applied model', opts, async (t) => {

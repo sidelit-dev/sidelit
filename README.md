@@ -55,7 +55,7 @@ Every command outputs `name=value` lines plus a `next:` hint, or a single JSON e
 | --- | --- | --- |
 | `start` | `start --agent <codex\|agy\|claude> [--permission write\|readonly] [--model <m>] [--effort <e>] [--cwd <dir>] [--add-dir <dir>]... [--title <t>] [--resume <nativeId>] <prompt>` | Start a persistent sub-session (`--prompt <text>`, `--prompt-file <path>`, or `--prompt -`) |
 | `send` | `send <id> [--model <m>] [--effort <e>] <prompt>` | Send the next turn once `idle` (auto-resumes worker if needed) |
-| `wait` | `wait [<id>...] [--any] [--timeout <sec>]` | Block until sessions become `idle` or `stalled` (default `50s`, max `3600s`) |
+| `wait` | `wait [<id>...] [--any] [--timeout <sec>]` | Block until sessions become `idle` or newly `stalled` (default `50s`, max `3600s`) |
 | `read` | `read <id> [--full] [--events [--since <seq>]]` | Read status, live progress, event stream, or completed reply (`reply-<n>.md`) |
 | `stop` | `stop <id>...` | Cancel active turn, terminate the worker process tree, and report `cleanup=confirmed\|unconfirmed` |
 | `list` | `list [--all] [--limit <n>]` | List coordinator's sessions (or all with `--all`; default `20`) |
@@ -63,7 +63,7 @@ Every command outputs `name=value` lines plus a `next:` hint, or a single JSON e
 | `models` | `models [<agent>...]` | List each CLI's models and reasoning efforts (`--json`) without spending tokens |
 | `clean` | `clean [--days <n>] [--dry-run]` | Safely prune idle sessions older than `<n>` days (default `30`) |
 | `doctor` | `doctor` | Check Node, config, CLI versions/auth, sandbox readiness, and leftover PIDs |
-| `version` / `help` | `version` / `help [<cmd>]` | Print version, usage, and active config defaults/aliases |
+| `version` / `help` | `version` / `help` / `<cmd> --help` | Print version, usage, and active config defaults/aliases |
 
 ## Optional Configuration (`~/.sidelit/config.json`)
 

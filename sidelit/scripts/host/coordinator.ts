@@ -1,10 +1,7 @@
 // What the coordinator's environment says about it, and the session markers a sub-session must not inherit.
-import {
-  coordinatorReapsProcesses,
-  detectCoordinatorAgent,
-  detectCoordinatorOwner,
-  dropSessionMarkers,
-} from '../protocol/index.ts'
+import { coordinatorReapsProcesses, dropSessionMarkers } from '../protocol/index.ts'
+
+export { detectCoordinatorAgent as coordinatorOf, detectCoordinatorOwner as ownerOf } from '../protocol/index.ts'
 
 /** Set for every sub-session's agent, so that one cannot start sub-sessions of its own. */
 export const SUB_SESSION_ENV = 'SIDELIT_SESSION'
@@ -17,15 +14,6 @@ export function isSubSession(env: NodeJS.ProcessEnv): boolean {
 // or when an outer bridge like WSL needs a foreground client (SIDELIT_KEEP_ALIVE).
 export function reapsLeftoverProcesses(env: NodeJS.ProcessEnv): boolean {
   return Boolean(coordinatorReapsProcesses(env) || env.SIDELIT_KEEP_ALIVE)
-}
-
-export function ownerOf(env: NodeJS.ProcessEnv): string | null {
-  return detectCoordinatorOwner(env)
-}
-
-/** Identifies which host coordinator CLI spawned this command from its own process env markers. */
-export function coordinatorOf(env: NodeJS.ProcessEnv): string | null {
-  return detectCoordinatorAgent(env)
 }
 
 export function dropCoordinatorMarkers(env: NodeJS.ProcessEnv): void {

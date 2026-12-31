@@ -1048,6 +1048,50 @@ test('agy quota keeps usage ok=true with plan undefined when acp returns no tier
   ])
 })
 
+test('agy quota retains plan when acp exits immediately on session/close without replying', {
+  timeout: 30_000,
+}, async (t) => {
+  for (const [label, exit] of [
+    ['exit 0', 0],
+    ['exit 1', 1],
+  ] as const) {
+    const rig = agyRig(t, {
+      version: 'agy 1.5.25',
+      usage: { stdout: agyUsageJson() },
+      acp: {
+        rules: [
+          on('initialize', [reply({ protocolVersion: 1 })]),
+          on('session/new', [
+            reply({
+              sessionId: 'sess-ultra',
+              _meta: {
+                antigravity: {
+                  tier: { id: 'g1-ultra-tier', name: 'Google AI Ultra' },
+                },
+              },
+            }),
+          ]),
+          { ...on('session/close'), exit },
+        ],
+      },
+    })
+
+    const report = await quotas.agy(rig.command)
+    assert.equal(report.ok, true, label)
+    assert.equal(report.plan, 'Google AI Ultra', label)
+    assert.deepEqual(
+      report.windows,
+      [{ label: 'gemini-5h', usedPercent: 25, leftPercent: 75, resetsAt: '2026-12-24T15:00:00.000Z' }],
+      label,
+    )
+    assert.deepEqual(
+      rig.acpFrames().map((frame) => frame.method),
+      ['initialize', 'session/new', 'session/close'],
+      label,
+    )
+  }
+})
+
 test('agy quota returns ok=false with plan undefined when usage fails even if acp returns a tier', {
   timeout: 30_000,
 }, async (t) => {

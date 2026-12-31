@@ -1,11 +1,11 @@
 // Optional user config (~/.sidelit/config.json), agent normalization, model/effort selection, and permissions.
 import fs from 'node:fs'
 import { join } from 'node:path'
-import type { Permission } from '../protocol/index.ts'
+import { type Permission, VENDOR_IDS, type VendorId } from '../protocol/index.ts'
 import { homeDir } from './store.ts'
 
 export { VERSION } from '../protocol/index.ts'
-export const AGENTS = Object.freeze(['codex', 'agy', 'claude'])
+export const AGENTS: readonly VendorId[] = VENDOR_IDS
 
 export interface UserConfig {
   permission?: Permission
@@ -24,13 +24,17 @@ const isObject = (value: unknown): value is Record<string, unknown> =>
 
 export const configPath = (): string => join(homeDir(), 'config.json')
 
-export function normalizeAgent(raw: unknown): string {
+const AGENT_ALIASES: Record<string, VendorId> = {
+  antigravity: 'agy',
+  'claude-code': 'claude',
+}
+
+export function normalizeAgent(raw: unknown): VendorId {
   const value = String(raw || '')
     .trim()
     .toLowerCase()
-  if (value === 'codex') return 'codex'
-  if (value === 'agy' || value === 'antigravity') return 'agy'
-  if (value === 'claude' || value === 'claude-code') return 'claude'
+  const agent = Object.hasOwn(AGENT_ALIASES, value) ? (AGENT_ALIASES[value] as VendorId) : value
+  if ((AGENTS as readonly string[]).includes(agent)) return agent as VendorId
   throw usage(`Unsupported agent "${raw}". Allowed agents: ${AGENTS.join(', ')}.`)
 }
 

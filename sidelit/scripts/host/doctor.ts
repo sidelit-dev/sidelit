@@ -141,29 +141,19 @@ async function cli(name: keyof typeof agents): Promise<{ cli: Check; signIn?: Ch
     }
 
     const cliPath = command.args.at(-1) ?? command.file
-    return {
-      cli: versionWarning
-        ? {
-            check: 'cli',
-            agent: name,
-            ok: false,
-            path: cliPath,
-            version: ver,
-            writeBoundary: probe.writeBoundary,
-            problem: versionWarning,
-            fix: `Update ${agents[name].command} to a supported version, then run doctor again.`,
-          }
-        : {
-            check: 'cli',
-            agent: name,
-            ok: true,
-            path: cliPath,
-            version: ver,
-            writeBoundary: probe.writeBoundary,
-          },
-      signIn: signInCheck,
-      sandbox: sandboxCheck,
+    const cliCheck: Check = {
+      check: 'cli',
+      agent: name,
+      ok: !versionWarning,
+      path: cliPath,
+      version: ver,
+      writeBoundary: probe.writeBoundary,
+      ...(versionWarning && {
+        problem: versionWarning,
+        fix: `Update ${agents[name].command} to a supported version, then run doctor again.`,
+      }),
     }
+    return { cli: cliCheck, signIn: signInCheck, sandbox: sandboxCheck }
   } catch (error) {
     return {
       cli: {
@@ -248,7 +238,7 @@ function checkConfig(): Check {
 export async function checkup(sandboxed: boolean): Promise<Check[]> {
   const node: Check = { check: 'node', ok: true, version: process.version, platform: process.platform }
   const config = checkConfig()
-  const results = await Promise.all((AGENTS as (keyof typeof agents)[]).map(cli))
+  const results = await Promise.all(AGENTS.map(cli))
   const clis = results.map((r) => r.cli)
   const signIns = results.flatMap((r) => (r.signIn ? [r.signIn] : []))
   const sandboxes = results.flatMap((r) => (r.sandbox ? [r.sandbox] : []))

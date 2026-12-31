@@ -236,8 +236,7 @@ export function writeMeta(meta: Meta): void {
 export const appendEvent = (id: string, record: EventRecord): void =>
   fs.appendFileSync(join(sessionDir(id), 'events.jsonl'), `${JSON.stringify(record)}\n`, { mode: PRIVATE_FILE })
 
-export function readEvents(id: string, since = 0): EventRecord[] {
-  const text = readWhole(join(sessionDir(id), 'events.jsonl'), (body) => body) ?? ''
+function parseEventsText(text: string, since = 0): EventRecord[] {
   const records: EventRecord[] = []
   for (const line of text.split('\n').slice(0, -1)) {
     try {
@@ -248,9 +247,13 @@ export function readEvents(id: string, since = 0): EventRecord[] {
   return records
 }
 
-export function repairEventLog(id: string): number {
+export function readEvents(id: string, since = 0): EventRecord[] {
+  return parseEventsText(readWhole(join(sessionDir(id), 'events.jsonl'), (body) => body) ?? '', since)
+}
+
+export function repairAndReadEvents(id: string): { seq: number; events: EventRecord[] } {
   const file = join(sessionDir(id), 'events.jsonl')
-  if (!fs.existsSync(file)) return 0
+  if (!fs.existsSync(file)) return { seq: 0, events: [] }
   const bytes = fs.readFileSync(file)
   let end = bytes.length
   while (end > 0) {
@@ -267,19 +270,20 @@ export function repairEventLog(id: string): number {
         const seq = (JSON.parse(line) as { seq?: unknown } | null)?.seq
         if (typeof seq === 'number') {
           if (end < bytes.length) fs.truncateSync(file, end)
-          return seq
+          return { seq, events: parseEventsText(bytes.subarray(0, end).toString('utf8')) }
         }
       } catch {}
     }
     end = start
   }
   if (bytes.length > 0) fs.truncateSync(file, 0)
-  return 0
+  return { seq: 0, events: [] }
 }
 
-export function writeReply(id: string, n: number, text: string): string {
+export const repairEventLog = (id: string): number => repairAndReadEvents(id).seq
+
+export function writeReply(id: string, n: number, text: string): void {
   writeAtomic(join(sessionDir(id), `reply-${n}.md`), text)
-  return `reply-${n}.md`
 }
 export const readReply = (id: string, file: string): string | null =>
   readWhole(join(sessionDir(id), file), String) ?? null

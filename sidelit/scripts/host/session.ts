@@ -3,7 +3,12 @@ import * as p from '../protocol/index.ts'
 import type { SendBody, SendReply } from './control.ts'
 import * as store from './store.ts'
 
-export type SessionOptions = { agent: p.Agent; meta: store.Meta; scratchDir: string }
+export type SessionOptions = {
+  agent: p.Agent
+  meta: store.Meta
+  scratchDir: string
+  initialEvents?: ReturnType<typeof store.readEvents>
+}
 
 export class SessionError extends Error {
   readonly code: string
@@ -43,7 +48,7 @@ export function startSession(options: SessionOptions): SessionHandle {
   const ended = Promise.withResolvers<void>()
   void ready.promise.catch(() => {})
 
-  const initialEvents = store.readEvents(id)
+  const initialEvents = options.initialEvents ?? store.readEvents(id)
   let seq = initialEvents.at(-1)?.seq ?? 0
   let priorUsage: { inputTokens: number; outputTokens: number } | undefined
   if (meta.nativeId !== null && agent.tracksThreadTotal !== false) {

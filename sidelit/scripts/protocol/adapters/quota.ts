@@ -13,7 +13,7 @@ import {
 } from '../types.ts'
 import { claudeEnv, ENTERPRISE_MCP, isClaudeSignedOut } from './claude-auth.ts'
 import { PROBE_ARGS } from './codex.ts'
-import { closeDetail, errMessage, runFrameProbe, runRpcProbe } from './probe.ts'
+import { closeDetail, errMessage, runAgySessionProbe, runFrameProbe, runRpcProbe } from './probe.ts'
 
 const PROBE_MS = 15_000
 const AGY_PROBE_MS = 20_000
@@ -832,29 +832,18 @@ async function checkAgyVersion(command: Command): Promise<{ error: QuotaReport }
 }
 
 function agyPlan(command: Command): Promise<string | undefined> {
-  const env: Record<string, string | null> = { ...AGY_ENV }
-  for (const key of Object.keys(process.env)) if (/^AGY_ACP_/i.test(key)) env[key] = null
-  return runRpcProbe<string | undefined>({
+  return runAgySessionProbe<string | undefined>({
     command,
-    args: ['acp'],
-    env,
-    jsonrpc: true,
+    env: AGY_ENV,
+    clientName: 'sidelit_quota',
     timeoutMs: AGY_OPTIONAL_MS,
     unsupportedMessage: 'Unsupported during quota probe.',
     onTimeout: () => undefined,
     onError: () => undefined,
-    async run(peer, finish) {
-      await peer.call('initialize', {
-        protocolVersion: 1,
-        clientInfo: { name: 'sidelit_quota', version: VERSION },
-        clientCapabilities: {},
-      })
-      const session = fields(await peer.call('session/new', { cwd: tmpdir(), mcpServers: [] }))
-      const sessionId = str(session.sessionId)
+    extract(rawSession) {
+      const session = fields(rawSession)
       const tier = fields(fields(fields(session._meta).antigravity).tier)
-      const plan = str(tier.name) || str(tier.id) || undefined
-      if (sessionId) await peer.call('session/close', { sessionId }).catch(() => {})
-      finish(plan)
+      return { sessionId: str(session.sessionId), result: str(tier.name) || str(tier.id) || undefined }
     },
   })
 }

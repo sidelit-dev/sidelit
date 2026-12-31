@@ -289,7 +289,7 @@ async function list(a: Args, owner: string | null): Promise<output.Output> {
 }
 
 async function quota(requested: string[]): Promise<output.Output> {
-  const names = requested.map(normalizeAgent)
+  const names = [...new Set(requested.map(normalizeAgent))]
   await requireNetwork()
   const { checkQuota } = await import('../host/probes.ts')
   const rows = await checkQuota(names)
@@ -297,7 +297,7 @@ async function quota(requested: string[]): Promise<output.Output> {
 }
 
 async function models(requested: string[]): Promise<output.Output> {
-  const names = requested.map(normalizeAgent)
+  const names = [...new Set(requested.map(normalizeAgent))]
   await requireNetwork()
   const { listModels } = await import('../host/probes.ts')
   const rows = await listModels(names)

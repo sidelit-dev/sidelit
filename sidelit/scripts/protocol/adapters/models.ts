@@ -1,16 +1,13 @@
 // Zero-token live model and per-model effort discovery for Codex, Antigravity, and Claude Code.
-import { tmpdir } from 'node:os'
 import { type Fields, fields, list, str } from '../json.ts'
-import { farewell } from '../rpc.ts'
 import type { Command } from '../spawn.ts'
 import { type ModelInfo, type ModelReport, VERSION } from '../types.ts'
 import { claudeEnv, ENTERPRISE_MCP, isClaudeSignedOut } from './claude-auth.ts'
 import { effortsOf, modelRows, PROBE_ARGS } from './codex.ts'
-import { closeDetail, errMessage, runFrameProbe, runRpcProbe } from './probe.ts'
+import { closeDetail, errMessage, runAgySessionProbe, runFrameProbe, runRpcProbe } from './probe.ts'
 
 const PROBE_MS = 15_000
 const AGY_PROBE_MS = 20_000
-const CLOSE_MS = 500
 const PLACEHOLDER_MODEL = /^MODEL_PLACEHOLDER(?:_|$)/
 
 export function codexModels(command: Command): Promise<ModelReport> {
@@ -51,27 +48,17 @@ export function codexModels(command: Command): Promise<ModelReport> {
 }
 
 export function agyModels(command: Command): Promise<ModelReport> {
-  const env: Record<string, string | null> = { AGY_CLI_DISABLE_AUTO_UPDATE: 'true' }
-  for (const key of Object.keys(process.env)) if (/^AGY_ACP_/i.test(key)) env[key] = null
-  return runRpcProbe<ModelReport>({
+  return runAgySessionProbe<ModelReport>({
     command,
-    args: ['acp'],
-    env,
-    jsonrpc: true,
+    clientName: 'sidelit',
     timeoutMs: AGY_PROBE_MS,
     unsupportedMessage: 'Unsupported during model probe.',
     onTimeout: () => ({ ok: false, error: 'Timed out reading Antigravity models.' }),
     onClose: (error, stderr) => ({ ok: false, error: closeDetail('Antigravity connection closed.', error, stderr) }),
     onError: (error) => ({ ok: false, error: errMessage(error) }),
-    async run(peer, finish) {
-      await peer.call('initialize', {
-        protocolVersion: 1,
-        clientInfo: { name: 'sidelit', version: VERSION },
-        clientCapabilities: {},
-      })
-      const session = fields(await peer.call('session/new', { cwd: tmpdir(), mcpServers: [] }))
+    extract(rawSession) {
+      const session = fields(rawSession)
       const sessionId = str(session.sessionId)
-      if (sessionId) await farewell(peer, 'session/close', { sessionId }, CLOSE_MS)
       const options = list(session.configOptions).map(fields)
       const modelOpt = options.find((o) => o.category === 'model' || o.id === 'model')
       const effortOpt = options.find(
@@ -115,7 +102,7 @@ export function agyModels(command: Command): Promise<ModelReport> {
           ...(defaultEffort && { defaultEffort }),
         })
       }
-      finish({ ok: true, models })
+      return { sessionId, result: { ok: true, models } }
     },
   })
 }

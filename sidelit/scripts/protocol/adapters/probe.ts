@@ -1,11 +1,13 @@
 // Shared one-shot RPC and line-framed probe lifecycle for vendor quota, model, and doctor checks.
 import { tmpdir } from 'node:os'
 import { type Frames, openFrames, ProtocolError } from '../frames.ts'
-import { connect, type Peer } from '../rpc.ts'
+import { connect, farewell, type Peer } from '../rpc.ts'
 import { type Cli, type Command, startCli } from '../spawn.ts'
+import { VERSION } from '../types.ts'
 
 const DRAIN_MS = 500
 const DEFAULT_MAX_FRAME_BYTES = 16 * 1024 * 1024
+const AGY_CLOSE_MS = 1_500
 
 export const errMessage = (error: unknown): string => (error instanceof Error ? error.message : String(error))
 
@@ -26,7 +28,6 @@ interface ProbeBase<T> {
   args: readonly string[]
   env?: Record<string, string | null>
   timeoutMs: number
-  maxFrameBytes?: number
   onTimeout: () => T
   onClose?: (error: Error | undefined, stderr: string) => T
   onError: (error: unknown) => T
@@ -43,13 +44,19 @@ export interface FrameProbeOptions<T> extends ProbeBase<T> {
   start: (frames: Frames) => void
 }
 
+export interface AgySessionProbeOptions<T> extends Omit<ProbeBase<T>, 'args'> {
+  clientName: string
+  unsupportedMessage: string
+  extract: (session: unknown) => { sessionId?: string; result: T }
+}
+
 async function runProbe<T>(
   options: ProbeBase<T>,
   attach: (
     proc: Cli,
     finish: (result: T) => void,
     handleClose: (error?: Error) => void,
-  ) => { close(): void; kick?: () => void | Promise<void> },
+  ) => { close(): void; kick: () => void | Promise<void> },
 ): Promise<T> {
   let cli: Cli | undefined
   try {
@@ -78,7 +85,7 @@ async function runProbe<T>(
       }
       const attached = attach(proc, finish, handleClose)
       transport = attached
-      if (!done && attached.kick) {
+      if (!done) {
         try {
           const pending = attached.kick()
           if (pending) {
@@ -104,7 +111,7 @@ export function runRpcProbe<T>(options: RpcProbeOptions<T>): Promise<T> {
       input: proc.stdout,
       output: proc.stdin,
       jsonrpc: options.jsonrpc,
-      maxFrameBytes: options.maxFrameBytes ?? DEFAULT_MAX_FRAME_BYTES,
+      maxFrameBytes: DEFAULT_MAX_FRAME_BYTES,
       onNotification: () => {},
       onRequest: (id) => peer.fail(id, { code: -32000, message: options.unsupportedMessage }),
       onClose,
@@ -118,10 +125,42 @@ export function runFrameProbe<T>(options: FrameProbeOptions<T>): Promise<T> {
     const frames = openFrames({
       input: proc.stdout,
       output: proc.stdin,
-      maxFrameBytes: options.maxFrameBytes ?? DEFAULT_MAX_FRAME_BYTES,
+      maxFrameBytes: DEFAULT_MAX_FRAME_BYTES,
       onFrame: (frame) => options.onFrame(frame, frames, finish),
       onClose,
     })
     return { close: () => frames.close(), kick: () => options.start(frames) }
+  })
+}
+
+export function runAgySessionProbe<T>(options: AgySessionProbeOptions<T>): Promise<T> {
+  const env: Record<string, string | null> = { AGY_CLI_DISABLE_AUTO_UPDATE: 'true', ...options.env }
+  for (const key of Object.keys(process.env)) if (/^AGY_ACP_/i.test(key)) env[key] = null
+  const { onClose } = options
+  let discovered: { value: T } | undefined
+  return runRpcProbe<T>({
+    command: options.command,
+    args: ['acp'],
+    env,
+    jsonrpc: true,
+    timeoutMs: options.timeoutMs,
+    unsupportedMessage: options.unsupportedMessage,
+    onTimeout: () => (discovered ? discovered.value : options.onTimeout()),
+    ...(onClose && {
+      onClose: (error: Error | undefined, stderr: string) => (discovered ? discovered.value : onClose(error, stderr)),
+    }),
+    onError: (error) => (discovered ? discovered.value : options.onError(error)),
+    async run(peer, finish) {
+      await peer.call('initialize', {
+        protocolVersion: 1,
+        clientInfo: { name: options.clientName, version: VERSION },
+        clientCapabilities: {},
+      })
+      const rawSession = await peer.call('session/new', { cwd: tmpdir(), mcpServers: [] })
+      const { sessionId, result } = options.extract(rawSession)
+      discovered = { value: result }
+      if (sessionId) await farewell(peer, 'session/close', { sessionId }, AGY_CLOSE_MS)
+      finish(result)
+    },
   })
 }
