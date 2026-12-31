@@ -21,6 +21,8 @@ export type NoticeKind =
 export interface Agent {
   /** Seconds without progress after which a running turn counts as stalled. */
   readonly stallAfterSec?: number
+  /** Whether this adapter tracks cumulative thread token totals and needs priorUsage on resume (defaults to true). */
+  readonly tracksThreadTotal?: boolean
   /** Starts the CLI and returns immediately; handshake ends in Sink.ready or Sink.closed. */
   open(options: OpenOptions, sink: Sink): Session
 }
@@ -141,6 +143,7 @@ export interface QuotaReport {
   credits?: QuotaCredits
   spendLimit?: QuotaSpendLimit
   note?: string
+  errorCode?: 'not_installed'
   error?: string
 }
 
@@ -175,6 +178,7 @@ export interface ModelInfo {
 export interface ModelReport {
   ok: boolean
   models?: ModelInfo[]
+  errorCode?: 'not_installed'
   error?: string
 }
 

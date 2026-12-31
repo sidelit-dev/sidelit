@@ -874,5 +874,9 @@ function open(command: Command, options: OpenOptions, sink: Sink): Session {
 
 export const claude: { command: string; create(command: Command): Agent } = {
   command: 'claude',
-  create: (command) => ({ stallAfterSec: 600, open: (options, sink) => open(command, options, sink) }),
+  create: (command) => ({
+    stallAfterSec: 600,
+    tracksThreadTotal: false,
+    open: (options, sink) => open(command, options, sink),
+  }),
 }

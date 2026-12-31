@@ -1,8 +1,6 @@
 // Zero-token live quota probes and fast-path doctor checks for Codex, Antigravity, and Claude Code.
 import { tmpdir } from 'node:os'
-import { openFrames, ProtocolError } from '../frames.ts'
 import { type Fields, fields, list, num, object, str } from '../json.ts'
-import { connect } from '../rpc.ts'
 import { type Cli, type Command, startCli } from '../spawn.ts'
 import {
   type FastAuthResult,
@@ -15,13 +13,13 @@ import {
 } from '../types.ts'
 import { claudeEnv, ENTERPRISE_MCP, isClaudeSignedOut } from './claude-auth.ts'
 import { PROBE_ARGS } from './codex.ts'
+import { closeDetail, errMessage, runFrameProbe, runRpcProbe } from './probe.ts'
 
 const PROBE_MS = 15_000
 const AGY_PROBE_MS = 20_000
 const AGY_OPTIONAL_MS = 8_000
 const AGY_VERSION_MS = 5_000
 const FAST_AUTH_MS = 10_000
-const DRAIN_MS = 500
 const MAX_AGY_BYTES = 512 * 1024
 const MAX_AUTH_BYTES = 64 * 1024
 const EPOCH_FLOOR_MS = 86_400_000
@@ -34,18 +32,9 @@ const AGY_LOGIN_STATUS_MIN = [1, 5, 28] as const
 const AGY_CREDITS_MIN = [1, 5, 31] as const
 const CLAUDE_MIN = [2, 1, 220] as const
 
-async function drainStderr(proc: Cli, error?: Error): Promise<string> {
-  if (!(error instanceof ProtocolError)) {
-    proc.stdin.end()
-    await Promise.race([proc.drained, new Promise((resolve) => setTimeout(resolve, DRAIN_MS).unref())])
-  }
-  return proc.stderrTail().trim()
-}
-
 const round2 = (n: number) => Math.round(n * 100) / 100
 const clamp = (n: number) => Math.min(100, Math.max(0, Math.round(n)))
 const clampPrecise = (n: number) => Math.min(100, Math.max(0, Math.round(n * 10) / 10))
-const msg = (e: unknown) => (e instanceof Error ? e.message : String(e))
 
 function isoSeconds(v: unknown): string | undefined {
   const ms = typeof v === 'number' ? v * 1000 : Number.NaN
@@ -298,37 +287,17 @@ const LEGACY_CODEX_API_KEY_ERR =
 const AUTH_FAILURE_ERR =
   /invalid|incorrect|expired|revoked|missing|unauthorized|unauthenticated|sign[- ]?in|log[- ]?in|401|403/i
 
-export async function codexQuota(command: Command): Promise<QuotaReport> {
-  let cli: Cli | undefined
-  try {
-    const proc = await startCli({ command, args: PROBE_ARGS, cwd: tmpdir() })
-    cli = proc
-    return await new Promise<QuotaReport>((resolve) => {
-      let done = false
-      const finish = (report: QuotaReport) => {
-        if (done) return
-        done = true
-        clearTimeout(timer)
-        peer.close()
-        resolve(report)
-      }
-      const timer = setTimeout(() => finish({ ok: false, error: 'Timed out reading Codex quota.' }), PROBE_MS)
-      const peer = connect({
-        input: proc.stdout,
-        output: proc.stdin,
-        jsonrpc: false,
-        maxFrameBytes: 16 * 1024 * 1024,
-        onNotification: () => {},
-        onRequest: (id) => peer.fail(id, { code: -32000, message: 'Unsupported during quota probe.' }),
-        onClose: (error) => {
-          if (done) return
-          void drainStderr(proc, error).then((stderr) => {
-            if (done) return
-            const detail = [error?.message ?? 'Codex connection closed.', stderr.slice(-400)].filter(Boolean).join('\n')
-            finish({ ok: false, error: detail })
-          })
-        },
-      })
+export function codexQuota(command: Command): Promise<QuotaReport> {
+  return runRpcProbe<QuotaReport>({
+    command,
+    args: PROBE_ARGS,
+    jsonrpc: false,
+    timeoutMs: PROBE_MS,
+    unsupportedMessage: 'Unsupported during quota probe.',
+    onTimeout: () => ({ ok: false, error: 'Timed out reading Codex quota.' }),
+    onClose: (error, stderr) => ({ ok: false, error: closeDetail('Codex connection closed.', error, stderr) }),
+    onError: (error) => ({ ok: false, error: errMessage(error) }),
+    run(peer, finish) {
       const call = (
         method: string,
         params: unknown,
@@ -399,12 +368,8 @@ export async function codexQuota(command: Command): Promise<QuotaReport> {
           )
         },
       )
-    })
-  } catch (error) {
-    return { ok: false, error: msg(error) }
-  } finally {
-    await cli?.close()
-  }
+    },
+  })
 }
 
 // ── Claude Quota ─────────────────────────────────────────────────────────────
@@ -628,95 +593,72 @@ function claudeWindows(rl: Fields): QuotaWindow[] {
   return legacy
 }
 
-async function runClaudeQuota(command: Command, enterprise: boolean): Promise<QuotaReport | 'relaunch'> {
-  let cli: Cli | undefined
-  try {
-    const args = [
-      ...['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose'],
-      ...['--setting-sources', 'user'],
-      ...(enterprise ? ['--disallowedTools', 'mcp__*'] : ['--strict-mcp-config']),
-    ]
-    const proc = await startCli({ command, args, cwd: tmpdir(), env: claudeEnv() })
-    cli = proc
-    return await new Promise<QuotaReport | 'relaunch'>((resolve) => {
-      let done = false
-      let expectedId = '1'
-      const finish = (report: QuotaReport | 'relaunch') => {
-        if (done) return
-        done = true
-        clearTimeout(timer)
-        frames.close()
-        resolve(report)
-      }
+function runClaudeQuota(command: Command, enterprise: boolean): Promise<QuotaReport | 'relaunch'> {
+  const args = [
+    ...['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose'],
+    ...['--setting-sources', 'user'],
+    ...(enterprise ? ['--disallowedTools', 'mcp__*'] : ['--strict-mcp-config']),
+  ]
+  let expectedId = '1'
+  return runFrameProbe<QuotaReport | 'relaunch'>({
+    command,
+    args,
+    env: claudeEnv(),
+    timeoutMs: PROBE_MS,
+    onTimeout: () => ({ ok: false, error: 'Timed out reading Claude quota.' }),
+    onClose: (error, stderr) =>
+      !enterprise && stderr.includes(ENTERPRISE_MCP)
+        ? 'relaunch'
+        : { ok: false, error: closeDetail('Claude connection closed.', error, stderr) },
+    onError: (error) => ({ ok: false, error: errMessage(error) }),
+    onFrame(frame, frames, finish) {
       const stop = (report: QuotaReport | 'relaunch') => {
         finish(report)
         return true
       }
-      const timer = setTimeout(() => finish({ ok: false, error: 'Timed out reading Claude quota.' }), PROBE_MS)
-      const frames = openFrames({
-        input: proc.stdout,
-        output: proc.stdin,
-        maxFrameBytes: 16 * 1024 * 1024,
-        onFrame(frame) {
-          if (frame.type !== 'control_response') return true
-          const res = fields(frame.response)
-          const id = str(res.request_id)
-          if (id !== expectedId) return true
-          if (id === '1') {
-            if (res.subtype !== 'success')
-              return stop({ ok: false, error: str(res.error) || 'Claude initialize failed.' })
-            const account = fields(fields(res.response).account)
-            if (isClaudeSignedOut(account))
-              return stop({ ok: false, error: 'Claude Code is not signed in. Run claude in a terminal and sign in.' })
-            const { tokenSource, apiKeySource = 'none' } = account
-            if (tokenSource === 'none' && apiKeySource !== 'none')
-              return stop({ ok: true, plan: 'api_key', note: 'API key billing (no subscription windows).' })
-            expectedId = '2'
-            frames.write({ type: 'control_request', request_id: '2', request: { subtype: 'get_usage' } })
-          } else if (id === '2') {
-            if (res.subtype !== 'success')
-              return stop({ ok: false, error: str(res.error) || 'Claude did not return usage.' })
-            const reply = fields(res.response)
-            const plan = str(reply.subscription_type) || undefined
-            if (reply.rate_limits_available === false)
-              return stop({ ok: true, ...(plan && { plan }), note: 'No subscription rate limits reported.' })
-            const rl = fields(reply.rate_limits)
-            const windows = claudeWindows(rl)
-            const credits = claudeCredits(rl)
-            const note = credits?.limitReached
-              ? 'Extra usage spend limit reached.'
-              : !windows.length && !credits
-                ? 'No quota windows reported.'
-                : undefined
-            return stop({
-              ok: true,
-              ...(plan && { plan }),
-              windows,
-              ...(credits && { credits }),
-              ...(note && { note }),
-            })
-          }
-          return true
-        },
-        onClose(error) {
-          if (done) return
-          void drainStderr(proc, error).then((stderr) => {
-            if (done) return
-            if (!enterprise && stderr.includes(ENTERPRISE_MCP)) return finish('relaunch')
-            const detail = [error?.message ?? 'Claude connection closed.', stderr.slice(-400)]
-              .filter(Boolean)
-              .join('\n')
-            finish({ ok: false, error: detail })
-          })
-        },
-      })
+      if (frame.type !== 'control_response') return true
+      const res = fields(frame.response)
+      const id = str(res.request_id)
+      if (id !== expectedId) return true
+      if (id === '1') {
+        if (res.subtype !== 'success') return stop({ ok: false, error: str(res.error) || 'Claude initialize failed.' })
+        const account = fields(fields(res.response).account)
+        if (isClaudeSignedOut(account))
+          return stop({ ok: false, error: 'Claude Code is not signed in. Run claude in a terminal and sign in.' })
+        const { tokenSource, apiKeySource = 'none' } = account
+        if (tokenSource === 'none' && apiKeySource !== 'none')
+          return stop({ ok: true, plan: 'api_key', note: 'API key billing (no subscription windows).' })
+        expectedId = '2'
+        frames.write({ type: 'control_request', request_id: '2', request: { subtype: 'get_usage' } })
+      } else if (id === '2') {
+        if (res.subtype !== 'success')
+          return stop({ ok: false, error: str(res.error) || 'Claude did not return usage.' })
+        const reply = fields(res.response)
+        const plan = str(reply.subscription_type) || undefined
+        if (reply.rate_limits_available === false)
+          return stop({ ok: true, ...(plan && { plan }), note: 'No subscription rate limits reported.' })
+        const rl = fields(reply.rate_limits)
+        const windows = claudeWindows(rl)
+        const credits = claudeCredits(rl)
+        const note = credits?.limitReached
+          ? 'Extra usage spend limit reached.'
+          : !windows.length && !credits
+            ? 'No quota windows reported.'
+            : undefined
+        return stop({
+          ok: true,
+          ...(plan && { plan }),
+          windows,
+          ...(credits && { credits }),
+          ...(note && { note }),
+        })
+      }
+      return true
+    },
+    start(frames) {
       frames.write({ type: 'control_request', request_id: '1', request: { subtype: 'initialize' } })
-    })
-  } catch (error) {
-    return { ok: false, error: msg(error) }
-  } finally {
-    await cli?.close()
-  }
+    },
+  })
 }
 
 export async function claudeQuota(command: Command): Promise<QuotaReport> {
@@ -885,59 +827,36 @@ async function checkAgyVersion(command: Command): Promise<{ error: QuotaReport }
     if (!parsed || !versionAtLeast(parsed, AGY_USAGE_MIN)) return { error: { ok: false, error: AGY_TOO_OLD } }
     return { parsed }
   } catch (error) {
-    return { error: { ok: false, error: msg(error) } }
+    return { error: { ok: false, error: errMessage(error) } }
   }
 }
 
-async function agyPlan(command: Command): Promise<string | undefined> {
-  let cli: Cli | undefined
-  try {
-    const env: Record<string, string | null> = { ...AGY_ENV }
-    for (const key of Object.keys(process.env)) if (/^AGY_ACP_/i.test(key)) env[key] = null
-    const proc = await startCli({ command, args: ['acp'], cwd: tmpdir(), env })
-    cli = proc
-    return await new Promise<string | undefined>((resolve) => {
-      let done = false
-      const finish = (plan?: string) => {
-        if (done) return
-        done = true
-        clearTimeout(timer)
-        peer.close()
-        resolve(plan)
-      }
-      const timer = setTimeout(() => finish(), AGY_OPTIONAL_MS)
-      const peer = connect({
-        input: proc.stdout,
-        output: proc.stdin,
-        jsonrpc: true,
-        maxFrameBytes: 16 * 1024 * 1024,
-        onNotification: () => {},
-        onRequest: (id) => peer.fail(id, { code: -32000, message: 'Unsupported during quota probe.' }),
-        onClose: () => finish(),
+function agyPlan(command: Command): Promise<string | undefined> {
+  const env: Record<string, string | null> = { ...AGY_ENV }
+  for (const key of Object.keys(process.env)) if (/^AGY_ACP_/i.test(key)) env[key] = null
+  return runRpcProbe<string | undefined>({
+    command,
+    args: ['acp'],
+    env,
+    jsonrpc: true,
+    timeoutMs: AGY_OPTIONAL_MS,
+    unsupportedMessage: 'Unsupported during quota probe.',
+    onTimeout: () => undefined,
+    onError: () => undefined,
+    async run(peer, finish) {
+      await peer.call('initialize', {
+        protocolVersion: 1,
+        clientInfo: { name: 'sidelit_quota', version: VERSION },
+        clientCapabilities: {},
       })
-      void (async () => {
-        try {
-          await peer.call('initialize', {
-            protocolVersion: 1,
-            clientInfo: { name: 'sidelit_quota', version: VERSION },
-            clientCapabilities: {},
-          })
-          const session = fields(await peer.call('session/new', { cwd: tmpdir(), mcpServers: [] }))
-          const sessionId = str(session.sessionId)
-          const tier = fields(fields(fields(session._meta).antigravity).tier)
-          const plan = str(tier.name) || str(tier.id) || undefined
-          if (sessionId) await peer.call('session/close', { sessionId }).catch(() => {})
-          finish(plan)
-        } catch {
-          finish()
-        }
-      })()
-    })
-  } catch {
-    return undefined
-  } finally {
-    await cli?.close()
-  }
+      const session = fields(await peer.call('session/new', { cwd: tmpdir(), mcpServers: [] }))
+      const sessionId = str(session.sessionId)
+      const tier = fields(fields(fields(session._meta).antigravity).tier)
+      const plan = str(tier.name) || str(tier.id) || undefined
+      if (sessionId) await peer.call('session/close', { sessionId }).catch(() => {})
+      finish(plan)
+    },
+  })
 }
 
 export async function agyQuota(command: Command): Promise<QuotaReport> {
@@ -969,7 +888,7 @@ export async function agyQuota(command: Command): Promise<QuotaReport> {
     if (!report.windows?.length && !report.credits && !parsed.explicitNote) report.note = 'No quota windows reported.'
     return report
   } catch (error) {
-    return { ok: false, error: msg(error) }
+    return { ok: false, error: errMessage(error) }
   }
 }
 
@@ -982,64 +901,40 @@ function parseSemver(text: string): [number, number, number] | undefined {
 
 async function codexWindowsSandbox(command: Command): Promise<SandboxReadiness | null> {
   if (process.platform !== 'win32') return null
-  let cli: Cli | undefined
-  try {
-    const proc = await startCli({ command, args: PROBE_ARGS, cwd: tmpdir() })
-    cli = proc
-    return await new Promise<SandboxReadiness | null>((resolve) => {
-      let done = false
-      const finish = (res: SandboxReadiness | null) => {
-        if (done) return
-        done = true
-        clearTimeout(timer)
-        peer.close()
-        resolve(res)
-      }
-      const timer = setTimeout(() => finish(null), FAST_AUTH_MS)
-      const peer = connect({
-        input: proc.stdout,
-        output: proc.stdin,
-        jsonrpc: false,
-        maxFrameBytes: 16 * 1024 * 1024,
-        onNotification: () => {},
-        onRequest: (id) => peer.fail(id, { code: -32000, message: 'Unsupported during doctor probe.' }),
-        onClose: () => finish(null),
+  return runRpcProbe<SandboxReadiness | null>({
+    command,
+    args: PROBE_ARGS,
+    jsonrpc: false,
+    timeoutMs: FAST_AUTH_MS,
+    unsupportedMessage: 'Unsupported during doctor probe.',
+    onTimeout: () => null,
+    onError: () => null,
+    async run(peer, finish) {
+      await peer.call('initialize', {
+        clientInfo: { name: 'sidelit_doctor', version: VERSION },
+        capabilities: { experimentalApi: true },
       })
-      void (async () => {
-        try {
-          await peer.call('initialize', {
-            clientInfo: { name: 'sidelit_doctor', version: VERSION },
-            capabilities: { experimentalApi: true },
-          })
-          peer.notify('initialized')
-          const raw = fields(await peer.call('windowsSandbox/readiness', undefined))
-          const status = str(raw.status)
-          if (status === 'ready') return finish({ status: 'ready' })
-          if (status === 'notConfigured') {
-            return finish({
-              status: 'notConfigured',
-              problem: 'Codex Windows sandbox is not configured; write-mode turns require it.',
-              fix: 'Set [windows] sandbox = "unelevated" (or "elevated") in ~/.codex/config.toml, then run doctor again.',
-            })
-          }
-          if (status === 'updateRequired') {
-            return finish({
-              status: 'updateRequired',
-              problem: 'Codex Windows sandbox requires an update before write-mode turns can run.',
-              fix: 'Update Codex CLI and refresh the Windows sandbox configuration, then run doctor again.',
-            })
-          }
-          finish(null)
-        } catch {
-          finish(null)
-        }
-      })()
-    })
-  } catch {
-    return null
-  } finally {
-    await cli?.close()
-  }
+      peer.notify('initialized')
+      const raw = fields(await peer.call('windowsSandbox/readiness', undefined))
+      const status = str(raw.status)
+      if (status === 'ready') return finish({ status: 'ready' })
+      if (status === 'notConfigured') {
+        return finish({
+          status: 'notConfigured',
+          problem: 'Codex Windows sandbox is not configured; write-mode turns require it.',
+          fix: 'Set [windows] sandbox = "unelevated" (or "elevated") in ~/.codex/config.toml, then run doctor again.',
+        })
+      }
+      if (status === 'updateRequired') {
+        return finish({
+          status: 'updateRequired',
+          problem: 'Codex Windows sandbox requires an update before write-mode turns can run.',
+          fix: 'Update Codex CLI and refresh the Windows sandbox configuration, then run doctor again.',
+        })
+      }
+      finish(null)
+    },
+  })
 }
 
 export const codexDoctor = {

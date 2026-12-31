@@ -7,6 +7,7 @@ export interface SessionView {
   agent: string
   title: string | null
   ownerKey: string | null
+  selfKey: string | null
   coordinator: string | null
   cwd: string
   addDirs?: string[]
@@ -41,6 +42,7 @@ export function viewOf(meta: Meta, live: Live | null, alive: boolean, now: numbe
     agent: meta.agent,
     title: meta.title,
     ownerKey: ownerDigest(meta.owner),
+    selfKey: ownerDigest(meta.nativeId),
     coordinator: meta.coordinator ?? null,
     cwd: meta.cwd,
     ...(meta.addDirs?.length && { addDirs: meta.addDirs }),

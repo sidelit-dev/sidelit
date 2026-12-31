@@ -32,23 +32,23 @@ const ALLOWED = {
     'protocol/spawn',
     'protocol/adapters/claude-auth',
   ],
+  'protocol/adapters/probe': ['protocol/types', 'protocol/frames', 'protocol/rpc', 'protocol/spawn'],
   'protocol/adapters/quota': [
     'protocol/types',
     'protocol/json',
-    'protocol/frames',
-    'protocol/rpc',
     'protocol/spawn',
     'protocol/adapters/claude-auth',
     'protocol/adapters/codex',
+    'protocol/adapters/probe',
   ],
   'protocol/adapters/models': [
     'protocol/types',
     'protocol/json',
-    'protocol/frames',
     'protocol/rpc',
     'protocol/spawn',
     'protocol/adapters/claude-auth',
     'protocol/adapters/codex',
+    'protocol/adapters/probe',
   ],
   'protocol/index': ['protocol/types', 'protocol/spawn', ...VENDORS],
   'host/store': ['protocol/index'],
@@ -60,8 +60,7 @@ const ALLOWED = {
   'host/worker': ['protocol/index', 'host/session', 'host/control', 'host/store', 'host/coordinator'],
   'host/doctor': ['protocol/index', 'host/store', 'host/config'],
   'host/clean': ['host/store', 'host/control'],
-  'host/quota': ['protocol/index', 'host/config'],
-  'host/models': ['protocol/index', 'host/config'],
+  'host/probes': ['protocol/index', 'host/config'],
   'cli/args': ['cli/output', 'host/config'],
   'cli/launch': ['host/store'],
   'cli/output': ['host/store', 'host/view'],
@@ -76,18 +75,18 @@ const ALLOWED = {
     'host/config',
     'host/coordinator',
     'host/doctor',
-    'host/quota',
-    'host/models',
+    'host/probes',
     'host/view',
   ],
   'sidelit.mjs': ['cli/main'],
   'wsl.mjs': [],
 }
 
-const DYNAMIC_ONLY = { 'cli/main': ['host/clean', 'host/doctor', 'host/quota', 'host/models'] }
+const DYNAMIC_ONLY = { 'cli/main': ['host/clean', 'host/doctor', 'host/probes'] }
 const ASSETS = new Set(['package.json'])
-const MAY_NAME_VENDORS = new Set(['protocol/index', 'host/config'])
-const VENDOR = /\b(codex|agy|antigravity|claude|gemini)\b/i
+// protocol/spawn sanitizes parent vendor env markers for spawned CLIs; wsl.mjs is a standalone zero-import bridge forwarding WSLENV markers.
+const MAY_NAME_VENDORS = new Set(['protocol/index', 'protocol/spawn', 'host/config', 'wsl.mjs'])
+const VENDOR = /(?:^|[^a-z0-9])(codex|agy|antigravity|claude|gemini)(?:$|[^a-z0-9])/i
 const CREATE_REQUIRE = /\bcreateRequire\b/
 const IMPORT = /(?:^|[^.\w$])(?:from|import)\s*(\(?)\s*(['"])([^'"\n]+)\2/g
 const DYNAMIC_NON_LITERAL = /(?:^|[^.\w$])import\s*\((?!\s*['"][^'"\n]+['"]\s*\))/

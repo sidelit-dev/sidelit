@@ -788,6 +788,6 @@ function open(command: Command, options: OpenOptions, sink: Sink): Session {
 export const codex: { command: string; create(command: Command): Agent } = {
   command: 'codex',
   create(command) {
-    return { stallAfterSec: 600, open: (options, sink) => open(command, options, sink) }
+    return { stallAfterSec: 600, tracksThreadTotal: true, open: (options, sink) => open(command, options, sink) }
   },
 }

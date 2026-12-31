@@ -10,6 +10,22 @@ const SELF = fileURLToPath(new URL(import.meta.url)).replaceAll('\\', '/')
 const QUOTED_SELF = SELF.includes('$') && !SELF.includes("'") ? `'${SELF}'` : `"${SELF}"`
 const SIDELIT = fileURLToPath(new URL('./sidelit.mjs', import.meta.url))
 const WSL = process.env.SIDELIT_WSL_BIN || path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'wsl.exe')
+const VALUE_FLAGS = new Set([
+  '--agent',
+  '--model',
+  '--effort',
+  '--permission',
+  '--cwd',
+  '--add-dir',
+  '--title',
+  '--resume',
+  '--prompt',
+  '--prompt-file',
+  '--timeout',
+  '--since',
+  '--limit',
+  '--days',
+])
 
 // Strip Windows /mnt/* PATH entries to prevent cross-OS shim crossover, keep Linux Node >= 24.3 (falling back to highest NVM semver), then exec sidelit.mjs.
 const BOOTSTRAP = [
@@ -46,7 +62,7 @@ const BOOTSTRAP = [
   `      v="\${a#--add-dir=}"`,
   '      case "$v" in /*) ad="$v" ;; \\\\\\\\*) ad="$v" ;; *) ad=$(wslpath -u "$v" 2>/dev/null) || ad="$v" ;; esac',
   '      args+=("--add-dir=$ad") ;;',
-  '    --agent|--model|--effort|--permission|--cwd|--title|--resume|--prompt|--prompt-file|--timeout|--since|--limit|--days)',
+  `    ${[...VALUE_FLAGS].filter((f) => f !== '--add-dir').join('|')})`,
   '      args+=("$a"); skip=1 ;;',
   '    *) args+=("$a") ;;',
   '  esac',
@@ -94,22 +110,6 @@ let promptBytes
 let hasPrompt = false
 let hasPromptFile = false
 let subHelp = false
-const VALUE_FLAGS = new Set([
-  '--agent',
-  '--model',
-  '--effort',
-  '--permission',
-  '--cwd',
-  '--add-dir',
-  '--title',
-  '--resume',
-  '--prompt',
-  '--prompt-file',
-  '--timeout',
-  '--since',
-  '--limit',
-  '--days',
-])
 const forwarded = []
 for (let i = 0; i < rest.length; i++) {
   const token = rest[i]

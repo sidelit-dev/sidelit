@@ -5,10 +5,27 @@ import { codex } from './adapters/codex.ts'
 import { agyModels, claudeModels, codexModels } from './adapters/models.ts'
 import { agyDoctor, agyQuota, claudeDoctor, claudeQuota, codexDoctor, codexQuota } from './adapters/quota.ts'
 
-export const agents = { codex, agy, claude }
-export const quotas = { codex: codexQuota, agy: agyQuota, claude: claudeQuota }
-export const models = { codex: codexModels, agy: agyModels, claude: claudeModels }
-export const diagnostics = { codex: codexDoctor, agy: agyDoctor, claude: claudeDoctor }
+export const vendors = {
+  codex: { agent: codex, quota: codexQuota, models: codexModels, doctor: codexDoctor },
+  agy: { agent: agy, quota: agyQuota, models: agyModels, doctor: agyDoctor },
+  claude: { agent: claude, quota: claudeQuota, models: claudeModels, doctor: claudeDoctor },
+} as const
+
+type VendorId = keyof typeof vendors
+type VendorField<K extends keyof (typeof vendors)[VendorId]> = {
+  [V in VendorId]: (typeof vendors)[V][K]
+}
+
+function pickVendor<K extends keyof (typeof vendors)[VendorId]>(field: K): VendorField<K> {
+  return Object.fromEntries(
+    (Object.keys(vendors) as VendorId[]).map((name) => [name, vendors[name][field]]),
+  ) as VendorField<K>
+}
+
+export const agents = pickVendor('agent')
+export const quotas = pickVendor('quota')
+export const models = pickVendor('models')
+export const diagnostics = pickVendor('doctor')
 
 /** Identifies which host coding CLI spawned this command from its own process env markers. */
 export function detectCoordinatorAgent(env: NodeJS.ProcessEnv): 'codex' | 'claude' | 'agy' | null {
@@ -18,6 +35,15 @@ export function detectCoordinatorAgent(env: NodeJS.ProcessEnv): 'codex' | 'claud
   if (env.ANTIGRAVITY_AGENT) return 'agy'
   if (env.CLAUDECODE) return 'claude'
   return null
+}
+
+// Not CLAUDE_CODE_HOST_SESSION_ID: a subagent inside that coordinator owns its sub-sessions itself, on purpose.
+export function detectCoordinatorOwner(env: NodeJS.ProcessEnv): string | null {
+  return env.CODEX_THREAD_ID || env.CLAUDE_CODE_SESSION_ID || env.ANTIGRAVITY_CONVERSATION_ID || null
+}
+
+export function coordinatorReapsProcesses(env: NodeJS.ProcessEnv): boolean {
+  return Boolean(env.ANTIGRAVITY_AGENT)
 }
 
 export { type Command, dropSessionMarkers, resolveCommand } from './spawn.ts'

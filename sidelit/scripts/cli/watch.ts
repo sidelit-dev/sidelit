@@ -28,12 +28,6 @@ const KEEPALIVE_MS = Number(process.env.SIDELIT_KEEPALIVE_MS) || 15_000
 // Large enough that almost every code review comes back in one read call without needing --full.
 const DEFAULT_REPLY_CHARS = 32_000
 
-function truncate(s: string, max: number): string {
-  if (s.length <= max) return s
-  const end = max > 0 && s.charCodeAt(max - 1) >= 0xd800 && s.charCodeAt(max - 1) <= 0xdbff ? max - 1 : max
-  return s.slice(0, end)
-}
-
 export function load(id: string): Meta {
   return store.readMeta(id) ?? fail('not_found', `There is no session "${id}". Check the id against list.`)
 }
@@ -142,7 +136,7 @@ export async function read(id: string, full: boolean, events: boolean, since: nu
   if (view.status === 'idle' && meta.lastTurn?.outcome === 'done' && reply === null) {
     notices.push({ kind: 'warning', text: `Reply file reply-${meta.lastTurn.n}.md is missing on disk.` })
   }
-  const text = reply && (full ? reply.text : truncate(reply.text, DEFAULT_REPLY_CHARS))
+  const text = reply && (full ? reply.text : store.sliceHead(reply.text, DEFAULT_REPLY_CHARS))
   const shown = reply && { turn: reply.turn, chars: reply.text.length, shown: text?.length, file: reply.file }
   const blocks: Block[] = []
   if (notices.length) {

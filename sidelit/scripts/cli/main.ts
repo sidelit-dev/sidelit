@@ -239,15 +239,9 @@ async function stop(ids: string[]): Promise<output.Output> {
   const results = await Promise.allSettled(
     metas.map(async (initial) => {
       let meta = initial
-      if (store.isLocked(meta.id, 'launch')) {
-        subjectId = meta.id
-        output.fail('busy', 'The session is starting; try again in a moment.')
-      }
+      if (store.isLocked(meta.id, 'launch')) output.fail('busy', 'The session is starting; try again in a moment.')
       if (!(await control.workerAlive(meta))) {
-        if (store.isLocked(meta.id, 'launch')) {
-          subjectId = meta.id
-          output.fail('busy', 'The session is starting; try again in a moment.')
-        }
+        if (store.isLocked(meta.id, 'launch')) output.fail('busy', 'The session is starting; try again in a moment.')
         return
       }
       if (meta.status === 'starting' && meta.port === null) {
@@ -255,15 +249,10 @@ async function stop(ids: string[]): Promise<output.Output> {
           await sleep(100)
           meta = load(meta.id)
         }
-        if (meta.status === 'starting' && meta.port === null) {
-          subjectId = meta.id
+        if (meta.status === 'starting' && meta.port === null)
           output.fail('busy', 'The session is starting; try again in a moment.')
-        }
         if (!(await control.workerAlive(meta))) {
-          if (store.isLocked(meta.id, 'launch')) {
-            subjectId = meta.id
-            output.fail('busy', 'The session is starting; try again in a moment.')
-          }
+          if (store.isLocked(meta.id, 'launch')) output.fail('busy', 'The session is starting; try again in a moment.')
           return
         }
       }
@@ -272,13 +261,9 @@ async function stop(ids: string[]): Promise<output.Output> {
       } catch (err) {
         if (codeOf(err) === 'unreachable') {
           const after = load(meta.id)
-          if (store.isLocked(meta.id, 'launch')) {
-            subjectId = meta.id
-            output.fail('busy', 'The session is starting; try again in a moment.')
-          }
+          if (store.isLocked(meta.id, 'launch')) output.fail('busy', 'The session is starting; try again in a moment.')
           if (!(await control.workerAlive(after, true))) return
         }
-        subjectId = meta.id
         throw err
       }
     }),
@@ -306,7 +291,7 @@ async function list(a: Args, owner: string | null): Promise<output.Output> {
 async function quota(requested: string[]): Promise<output.Output> {
   const names = requested.map(normalizeAgent)
   await requireNetwork()
-  const { checkQuota } = await import('../host/quota.ts')
+  const { checkQuota } = await import('../host/probes.ts')
   const rows = await checkQuota(names)
   return { lines: output.quotaLines(rows), json: { quotas: rows }, next: 'none' }
 }
@@ -314,7 +299,7 @@ async function quota(requested: string[]): Promise<output.Output> {
 async function models(requested: string[]): Promise<output.Output> {
   const names = requested.map(normalizeAgent)
   await requireNetwork()
-  const { listModels } = await import('../host/models.ts')
+  const { listModels } = await import('../host/probes.ts')
   const rows = await listModels(names)
   return { lines: output.modelLines(rows), json: { agents: rows }, next: 'none' }
 }

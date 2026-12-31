@@ -27,12 +27,6 @@ const now = () => new Date().toISOString()
 const busy = (message: string) => new SessionError('busy', message)
 const NO_WORKER = { status: 'idle', workerPid: null, port: null, token: null } as const
 
-function sliceHead(s: string, max: number): string {
-  if (s.length <= max) return s
-  const end = max > 0 && s.charCodeAt(max - 1) >= 0xd800 && s.charCodeAt(max - 1) <= 0xdbff ? max - 1 : max
-  return s.slice(0, end)
-}
-
 function sliceTail(s: string, max: number): string {
   if (s.length <= max) return s
   let start = s.length - max
@@ -52,7 +46,7 @@ export function startSession(options: SessionOptions): SessionHandle {
   const initialEvents = store.readEvents(id)
   let seq = initialEvents.at(-1)?.seq ?? 0
   let priorUsage: { inputTokens: number; outputTokens: number } | undefined
-  if (meta.nativeId !== null) {
+  if (meta.nativeId !== null && agent.tracksThreadTotal !== false) {
     let baseIdx = -1
     for (let i = initialEvents.length - 1; i >= 0; i--) {
       const e = initialEvents[i]
@@ -264,7 +258,7 @@ export function startSession(options: SessionOptions): SessionHandle {
     event: guard((event) => {
       if (event.type === 'text') {
         const cut = event.text.length > p.MAX_TEXT_CHARS
-        const text = cut ? `${sliceHead(event.text, p.MAX_TEXT_CHARS - 19)}\n[Reply truncated.]` : event.text
+        const text = cut ? `${store.sliceHead(event.text, p.MAX_TEXT_CHARS - 19)}\n[Reply truncated.]` : event.text
         write('text', { text, ...(event.commentary && { commentary: true }), ...(!turnOpen && { afterTurn: true }) })
         if (turnOpen && text.trim()) {
           if (event.commentary) commentary = text
@@ -276,9 +270,9 @@ export function startSession(options: SessionOptions): SessionHandle {
         const { key, status } = event
         const extra =
           event.status === 'started'
-            ? { detail: event.detail !== undefined ? sliceHead(event.detail, 2000) : undefined }
+            ? { detail: event.detail !== undefined ? store.sliceHead(event.detail, 2000) : undefined }
             : { ms: event.ms }
-        write('tool', { key, name: sliceHead(event.name, 200), status, ...extra })
+        write('tool', { key, name: store.sliceHead(event.name, 200), status, ...extra })
         const before = runningTools.size
         if (status !== 'started') runningTools.delete(key)
         else if (turnOpen && meta.lastTurn) {
@@ -293,7 +287,7 @@ export function startSession(options: SessionOptions): SessionHandle {
         // Flush immediately across 0 <-> >0 transitions so fast tools never leave runningTools stuck >0.
         return touchLive((before === 0) !== (runningTools.size === 0))
       } else {
-        write('notice', { kind: event.kind, text: sliceHead(event.text, 2000) })
+        write('notice', { kind: event.kind, text: store.sliceHead(event.text, 2000) })
       }
       touchLive()
     }),

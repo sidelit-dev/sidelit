@@ -114,7 +114,10 @@ function shebang(file: string): string[] | undefined {
 }
 
 const notFound = (name: string) =>
-  new Error(`"${name}" was not found on PATH. Install it, or restart your coordinator if you just installed it.`)
+  Object.assign(
+    new Error(`"${name}" was not found on PATH. Install it, or restart your coordinator if you just installed it.`),
+    { code: 'not_installed' as const },
+  )
 
 /** Finds `name` in PATH: prefers .exe over npm .cmd shims on Windows, and unpacks shims into their target executable or node + script. */
 export function resolveCommand(name: string, pathEnv = process.env.PATH ?? ''): Command {

@@ -206,6 +206,7 @@ export const agy = {
   create(command: Command): Agent {
     return {
       stallAfterSec: 600,
+      tracksThreadTotal: false,
       open: (options, sink) => acp(command, {}, dialect(options.checkSignIn === true)).open(options, sink),
     }
   },

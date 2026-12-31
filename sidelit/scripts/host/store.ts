@@ -83,6 +83,12 @@ const pause = (ms: number) => Atomics.wait(new Int32Array(new SharedArrayBuffer(
 export const homeDir = (): string => resolve(process.env.SIDELIT_HOME || join(homedir(), '.sidelit'))
 export const sessionsRoot = (): string => join(homeDir(), 'sessions')
 export const newSessionId = (agent: string): string => `${agent}-${randomBytes(4).toString('hex')}`
+
+export function sliceHead(s: string, max: number): string {
+  if (s.length <= max) return s
+  const end = max > 0 && s.charCodeAt(max - 1) >= 0xd800 && s.charCodeAt(max - 1) <= 0xdbff ? max - 1 : max
+  return s.slice(0, end)
+}
 export function sessionDir(id: string): string {
   if (!ID.test(id)) throw fail('usage', `"${id}" is not a session id. Copy the id from list or start.`)
   return join(sessionsRoot(), id)
