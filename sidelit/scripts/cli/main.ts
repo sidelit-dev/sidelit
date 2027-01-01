@@ -18,7 +18,7 @@ import { type SessionView, viewOf } from '../host/view.ts'
 import { type Args, int, PROMPT, parse, readPrompt, USAGE } from './args.ts'
 import { launchWorker, requireNetwork, sandboxed, withLaunchLock } from './launch.ts'
 import * as output from './output.ts'
-import { load, look, mine, POLL_MS, read, wait } from './watch.ts'
+import { load, look, mine, POLL_MS, read, readTurns, wait } from './watch.ts'
 
 let json = false
 let subjectId: string | undefined
@@ -59,6 +59,13 @@ async function run(argv: string[]): Promise<output.Output> {
   if (a.name === 'send') return send(a, reaps)
   if (a.name === 'wait') return wait(args, flags.has('any'), int(values.timeout, 'timeout', 1, 3600), owner)
   if (a.name === 'read') {
+    if (flags.has('turns')) {
+      if (flags.has('full') || flags.has('events') || values.since !== undefined) {
+        output.fail('usage', '--turns cannot be combined with --full, --events, or --since.')
+      }
+      return readTurns(args)
+    }
+    if (args.length > 1) output.fail('usage', `Unexpected arguments. Usage: sidelit.mjs ${USAGE.read}`)
     const since = int(values.since, 'since', 0)
     if (since !== undefined && !flags.has('events')) output.fail('usage', '--since works only with --events.')
     return read(args[0] as string, flags.has('full'), flags.has('events'), since)

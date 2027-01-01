@@ -56,7 +56,7 @@ Every command outputs `name=value` lines plus a `next:` hint, or a single JSON e
 | `start` | `start --agent <codex\|agy\|claude> [--permission write\|readonly] [--model <m>] [--effort <e>] [--cwd <dir>] [--add-dir <dir>]... [--title <t>] [--resume <nativeId>] <prompt>` | Start a persistent sub-session (`--prompt <text>`, `--prompt-file <path>`, or `--prompt -`) |
 | `send` | `send <id> [--model <m>] [--effort <e>] <prompt>` | Send the next turn once `idle` (auto-resumes worker if needed) |
 | `wait` | `wait [<id>...] [--any] [--timeout <sec>]` | Block until sessions become `idle` or newly `stalled` (default `50s`, max `3600s`) |
-| `read` | `read <id> [--full] [--events [--since <seq>]]` | Read status, live progress, event stream, or completed reply (`reply-<n>.md`) |
+| `read` | `read <id> [--full] [--events [--since <seq>]] \| read <id>... --turns` | Read status, live progress, event stream, batch turn summaries, or completed reply (`reply-<n>.md`) |
 | `stop` | `stop <id>...` | Cancel active turn, terminate the worker process tree, and report `cleanup=confirmed\|unconfirmed` |
 | `list` | `list [--all] [--limit <n>]` | List coordinator's sessions (or all with `--all`; default `20`) |
 | `quota` | `quota [<agent>...]` | Probe live rate-limit windows and credits without spending tokens |

@@ -9,7 +9,7 @@ description: >-
   hunt for edge cases", or parallel multi-model cross-checks. Works from any
   coordinating agent. Not for your own built-in subagents.
 metadata:
-  version: 0.6.4
+  version: 0.6.5
 ---
 
 # Sidelit
@@ -42,7 +42,7 @@ node "<skill>/scripts/sidelit.mjs" send <id> --prompt-file <file>
 node "<skill>/scripts/sidelit.mjs" stop <id>...
 ```
 
-Also available: `list [--all] [--limit <n>]`, `quota [<agent>...]`, `models [<agent>...]`, `clean [--days <n>] [--dry-run]`, `doctor`, `version` (`--version` / `-v`), and `help` (`--help` / `-h`). Pass repeatable `--add-dir <dir>` on `start` to grant access to additional existing directories (such as a `git worktree` parent or sibling repo) without leaving `readonly`.
+Also available: `list [--all] [--limit <n>]`, `read <id>... --turns`, `quota [<agent>...]`, `models [<agent>...]`, `clean [--days <n>] [--dry-run]`, `doctor`, `version` (`--version` / `-v`), and `help` (`--help` / `-h`). Pass repeatable `--add-dir <dir>` on `start` to grant access to additional existing directories (such as a `git worktree` parent or sibling repo) without leaving `readonly`.
 
 - **Session continuity & title**: use `send <id>` to keep implementation and follow-up fixes in one session; use fresh sessions for independent tests and blind reviews; `stop` finished partners. Always pass a concise `--title "[Project] Topic"` on `start` (syncs to Codex/Claude sidebars on new sessions and Codex thread forks; resumed threads keep their existing native title).
 - **Dispatch feedback**: right after every `start` or `send` succeeds (before `wait`), briefly notify the user in the user's language with the title, agent, observed/requested model, effort, permission, and session id—e.g., `[Checkout] Concurrency review dispatched — codex / <model>, effort=high, write (codex-a1b2c3d4)`. For parallel starts, list all dispatched sessions together before waiting.
